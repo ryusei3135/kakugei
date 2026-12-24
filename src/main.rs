@@ -1,5 +1,9 @@
+use macroquad::audio::{load_sound_from_bytes, play_sound_once, Sound};
 use macroquad::prelude::*;
 use macroquad::rand;
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::errors::Error as AudioError;
+use symphonia::core::io::MediaSourceStream;
 
 #[derive(PartialEq, Clone, Copy)]
 enum AnimState {
@@ -227,6 +231,120 @@ impl Ai {
     }
 }
 
+// スタミナの調整用
+const STAMINA_MAX: f32 = 100.0;
+const STAMINA_RECOVERY: f32 = 4.0; // 1秒あたりの回復量
+const PUNCH_DAMAGE: f32 = 10.0;
+const KICK_DAMAGE: f32 = 18.0;
+
+// gauge.png 内の位置（画像のピクセル単位）
+const GAUGE_FRAME: Rect = Rect { x: 77.0, y: 215.0, w: 2018.0, h: 255.0 }; // 余白を除いた枠全体
+const GAUGE_INNER: Rect = Rect { x: 160.0, y: 265.0, w: 1853.0, h: 151.0 }; // 中身を塗る範囲
+
+// スタミナゲージを描画する。from_right が true なら右端を基準に残量を表示
+fn draw_gauge(frame: &Texture2D, x: f32, y: f32, width: f32, ratio: f32, from_right: bool) {
+    let scale = width / GAUGE_FRAME.w;
+    let inner_x = x + (GAUGE_INNER.x - GAUGE_FRAME.x) * scale;
+    let inner_y = y + (GAUGE_INNER.y - GAUGE_FRAME.y) * scale;
+    let inner_w = GAUGE_INNER.w * scale;
+    let inner_h = GAUGE_INNER.h * scale;
+
+    // 中身を先に描いて、その上に枠を重ねる
+    let fill_w = inner_w * ratio.clamp(0.0, 1.0);
+    let fill_x = if from_right { inner_x + inner_w - fill_w } else { inner_x };
+    draw_rectangle(inner_x, inner_y, inner_w, inner_h, Color::new(0.15, 0.15, 0.15, 0.8));
+    draw_rectangle(fill_x, inner_y, fill_w, inner_h, ORANGE);
+
+    draw_texture_ex(
+        frame,
+        x,
+        y,
+        WHITE,
+        DrawTextureParams {
+            source: Some(GAUGE_FRAME),
+            dest_size: Some(vec2(width, GAUGE_FRAME.h * scale)),
+            ..Default::default()
+        },
+    );
+}
+
+// 試合の進行状態
+#[derive(Clone, Copy, PartialEq)]
+enum GameState {
+    Waiting,        // Enter待ち
+    Countdown(f32), // 開始までの残り秒数
+    Playing,        // 対戦中
+}
+
+const COUNTDOWN_SECONDS: f32 = 3.0;
+
+// 画面の横中央に文字を描画する
+fn draw_text_center(text: &str, y: f32, font_size: u16, color: Color) {
+    let size = measure_text(text, None, font_size, 1.0);
+    draw_text(text, (screen_width() - size.width) / 2.0, y, font_size as f32, color);
+}
+
+// macroquad は mp3 を再生できないので、読み込み時に WAV(16bit ステレオ) へ変換する
+fn mp3_to_wav(data: Vec<u8>) -> Result<Vec<u8>, AudioError> {
+    let stream = MediaSourceStream::new(Box::new(std::io::Cursor::new(data)), Default::default());
+    let mut format = symphonia::default::get_probe()
+        .format(&Default::default(), stream, &Default::default(), &Default::default())?
+        .format;
+    let track = format
+        .default_track()
+        .ok_or(AudioError::Unsupported("no audio track"))?;
+    let track_id = track.id;
+    let mut decoder =
+        symphonia::default::get_codecs().make(&track.codec_params, &Default::default())?;
+
+    let mut pcm: Vec<u8> = Vec::new();
+    let mut sample_rate = 44100;
+    // ファイル末尾に達すると next_packet がエラーを返して終了する
+    while let Ok(packet) = format.next_packet() {
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(AudioError::DecodeError(_)) => continue, // 壊れたフレームは飛ばす
+            Err(e) => return Err(e),
+        };
+        let spec = *decoded.spec();
+        sample_rate = spec.rate;
+        let channels = spec.channels.count();
+        let mut buffer = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
+        buffer.copy_interleaved_ref(decoded);
+        for frame in buffer.samples().chunks(channels) {
+            let left = frame[0];
+            let right = *frame.get(1).unwrap_or(&left);
+            pcm.extend_from_slice(&left.to_le_bytes());
+            pcm.extend_from_slice(&right.to_le_bytes());
+        }
+    }
+
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&2u16.to_le_bytes()); // ステレオ
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&pcm);
+    Ok(wav)
+}
+
+async fn load_mp3(path: &str) -> Sound {
+    let data = load_file(path).await.unwrap();
+    let wav = mp3_to_wav(data).unwrap();
+    load_sound_from_bytes(&wav).await.unwrap()
+}
+
 struct Fighter {
     x: f32,
     y: f32,
@@ -243,6 +361,8 @@ struct Fighter {
     hit_stun_timer: f32,  // 被弾硬直の残り時間
     attack_has_hit: bool, // 1回の攻撃で多段ヒットしないためのフラグ
     tint: Color,          // 自分と敵を区別するための色調
+    stamina: f32,
+    attack_started: bool, // このフレームで攻撃を出したか（効果音用）
 }
 
 impl Fighter {
@@ -263,6 +383,8 @@ impl Fighter {
             hit_stun_timer: 0.0,
             attack_has_hit: false,
             tint,
+            stamina: STAMINA_MAX,
+            attack_started: false,
         }
     }
 
@@ -294,19 +416,30 @@ impl Fighter {
         Some(Rect::new(hit_x, self.y + 20.0, reach, self.height - 40.0))
     }
 
+    fn attack_damage(&self) -> f32 {
+        match self.state {
+            AnimState::Punch => PUNCH_DAMAGE,
+            AnimState::HighKick => KICK_DAMAGE,
+            _ => 0.0,
+        }
+    }
+
     // 体の当たり判定（食らい判定）
     fn get_hurtbox(&self) -> Rect {
         Rect::new(self.x + 24.0, self.y + 10.0, self.width - 48.0, self.height - 10.0)
     }
 
     // 攻撃を受けたときの処理
-    fn take_hit(&mut self, attacker_facing_left: bool) {
+    fn take_hit(&mut self, attacker_facing_left: bool, damage: f32) {
         // Shiftガード中なら攻撃を無効化（少しだけ後ろに押し戻す）
         if self.state == AnimState::Guard {
             let push = if attacker_facing_left { -15.0 } else { 15.0 };
             self.x += push;
             return;
         }
+
+        // スタミナを減らす（0未満にはしない）
+        self.stamina = (self.stamina - damage).max(0.0);
 
         // ガードしていなければ被弾状態（hit_pose_2）にしてノックバック
         self.state = AnimState::Hit;
@@ -317,6 +450,11 @@ impl Fighter {
     }
 
     fn update(&mut self, dt: f32, textures: &FighterTextures, input: Input) {
+        self.attack_started = false;
+
+        // スタミナは時間経過で回復
+        self.stamina = (self.stamina + STAMINA_RECOVERY * dt).min(STAMINA_MAX);
+
         // 1. 被弾硬直中の処理（操作不能）
         if self.state == AnimState::Hit {
             self.hit_stun_timer -= dt;
@@ -364,11 +502,13 @@ impl Fighter {
                     self.current_frame = 0;
                     self.anim_timer = 0.0;
                     self.attack_has_hit = false;
+                    self.attack_started = true;
                 } else if input.kick {
                     self.state = AnimState::HighKick;
                     self.current_frame = 0;
                     self.anim_timer = 0.0;
                     self.attack_has_hit = false;
+                    self.attack_started = true;
                 }
             }
         }
@@ -465,6 +605,12 @@ impl Fighter {
 async fn main() {
     let bg_texture = load_texture("assets/bg.png").await.unwrap();
     let textures = FighterTextures::load().await;
+    let gauge_texture = load_texture("assets/gauge.png").await.unwrap();
+
+    let punch_sounds = [
+        load_mp3("assets/punch_mp3_1.mp3").await,
+        load_mp3("assets/punch_mp3_2.mp3").await,
+    ];
 
     let initial_y = screen_height() * 0.75 - 128.0;
     // 左：自分（1P、右向き、通常色）
@@ -476,6 +622,8 @@ async fn main() {
     let mut ai = Ai::new();
     let mut vs_cpu = true; // F1で 対CPU / 2人対戦 を切り替え
 
+    let mut game_state = GameState::Waiting;
+
     loop {
         let dt = get_frame_time();
         if is_key_pressed(KeyCode::F1) {
@@ -483,18 +631,53 @@ async fn main() {
             ai = Ai::new();
         }
         // 1. それぞれの更新
-        player1.update(dt, &textures, Input::from_keyboard(true));
-        let input2 = if vs_cpu {
+        // Enterでカウントダウン開始
+        match game_state {
+            GameState::Waiting => {
+                if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
+                    game_state = GameState::Countdown(COUNTDOWN_SECONDS);
+                }
+            }
+            GameState::Countdown(remaining) => {
+                let remaining = remaining - dt;
+                game_state = if remaining > 0.0 {
+                    GameState::Countdown(remaining)
+                } else {
+                    GameState::Playing
+                };
+            }
+            GameState::Playing => {}
+        }
+
+        // 対戦中以外はキー入力もCPUも受け付けない（空の入力を渡す）
+        let playing = game_state == GameState::Playing;
+        let input1 = if playing {
+            Input::from_keyboard(true)
+        } else {
+            Input::default()
+        };
+        let input2 = if !playing {
+            Input::default()
+        } else if vs_cpu {
             ai.think(dt, &player2, &player1)
         } else {
             Input::from_keyboard(false)
         };
+        player1.update(dt, &textures, input1);
         player2.update(dt, &textures, input2);
+
+        // 攻撃を出したら、2種類の音のどちらかをランダムに再生
+        for fighter in [&player1, &player2] {
+            if fighter.attack_started {
+                let index = rand::gen_range(0, punch_sounds.len());
+                play_sound_once(&punch_sounds[index]);
+            }
+        }
         // 2. 攻撃の当たり判定チェック（自分 -> 敵）
         if !player1.attack_has_hit {
             if let Some(hitbox) = player1.get_attack_hitbox() {
                 if hitbox.overlaps(&player2.get_hurtbox()) {
-                    player2.take_hit(player1.facing_left);
+                    player2.take_hit(player1.facing_left, player1.attack_damage());
                     player1.attack_has_hit = true;
                 }
             }
@@ -503,7 +686,7 @@ async fn main() {
         if !player2.attack_has_hit {
             if let Some(hitbox) = player2.get_attack_hitbox() {
                 if hitbox.overlaps(&player1.get_hurtbox()) {
-                    player1.take_hit(player2.facing_left);
+                    player1.take_hit(player2.facing_left, player2.attack_damage());
                     player2.attack_has_hit = true;
                 }
             }
@@ -522,6 +705,17 @@ async fn main() {
         );
         player1.draw(&textures);
         player2.draw(&textures);
+
+        // 開始前は画面を薄暗くする
+        if !playing {
+            draw_rectangle(
+                0.0,
+                0.0,
+                screen_width(),
+                screen_height(),
+                Color::new(0.0, 0.0, 0.0, 0.5),
+            );
+        }
         // 操作ガイド表示
         draw_text("1P (Left): A/D Move | Space Jump | W Punch | Q Kick | L-Shift Guard", 15.0, 25.0, 18.0, WHITE);
         let guide2 = if vs_cpu {
@@ -530,6 +724,28 @@ async fn main() {
             "2P (Right): Arrows Move/Jump | K Punch | L Kick | R-Shift Guard | F1: CPU mode"
         };
         draw_text(guide2, 15.0, 48.0, 18.0, LIGHTGRAY);
+        // スタミナゲージ（左：1P、右：2P）
+        let gauge_w = screen_width() * 0.4;
+        draw_gauge(&gauge_texture, 15.0, 60.0, gauge_w, player1.stamina / STAMINA_MAX, false);
+        draw_gauge(
+            &gauge_texture,
+            screen_width() - gauge_w - 15.0,
+            60.0,
+            gauge_w,
+            player2.stamina / STAMINA_MAX,
+            true,
+        );
+        // 開始前のメッセージ
+        let center_y = screen_height() * 0.45;
+        match game_state {
+            GameState::Waiting => {
+                draw_text_center("PRESS ENTER TO START", center_y, 48, WHITE);
+            }
+            GameState::Countdown(remaining) => {
+                draw_text_center(&format!("{}", remaining.ceil()), center_y, 120, YELLOW);
+            }
+            GameState::Playing => {}
+        }
         next_frame().await
     }
 }
