@@ -39,6 +39,7 @@ jobs:
       - name: Upload Windows binary
         uses: actions/upload-artifact@v4
         with:
-          name: windows-executable
-          # ※「your-app-name」の部分は Cargo.toml の name に書き換えてください
-          path: target/release/your-app-name.exe
+          name: kakugei-windows
+          path: |
+            target/release/kakugei.exe
+            assets/
