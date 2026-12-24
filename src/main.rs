@@ -26,7 +26,16 @@ struct MoveData {
     throw: bool,  // 投げ技（ガード不可・地上の相手のみ・打ち上げる）
 }
 
+// 突進と、闘魂必殺の踏み込みの速さ（60fpsで1フレーム50px）
+const RUSH_SPEED: f32 = 3000.0;
+const RUSH_STOP: f32 = 70.0; // 相手との間隔がここまで来たら止まる
+
 impl Move {
+    // 闘魂必殺は回避以外では防げない
+    fn is_tokon(self) -> bool {
+        matches!(self, Move::TokonOsoto | Move::TokonOgoshi)
+    }
+
     fn data(self) -> MoveData {
         let (frame_time, reach, damage, spirit, lunge, throw) = match self {
             Move::Punch => (0.07, 65.0, 8.0, 6.0, 0.0, false),
@@ -462,7 +471,12 @@ impl Fighter {
         } else {
             self.x + self.width - 40.0
         };
-        Some((mv, Rect::new(hit_x, self.y + 20.0, reach, self.height - 40.0)))
+        let (top, height) = if mv.is_tokon() {
+            (self.y - 150.0, self.height + 150.0)
+        } else {
+            (self.y + 20.0, self.height - 40.0)
+        };
+        Some((mv, Rect::new(hit_x, top, reach, height)))
     }
 
     // 体の当たり判定（食らい判定）
@@ -470,14 +484,29 @@ impl Fighter {
         Rect::new(self.x + 24.0, self.y + 10.0, self.width - 48.0, self.height - 10.0)
     }
 
-    // 攻撃が当たったら true を返す（回避されたら false）
+    // この攻撃の判定が終わった（当たった・防いだ・回避した）なら true を返す
     fn take_hit(&mut self, mv: Move, attacker_direction: f32) -> bool {
         let data = mv.data();
-        if self.state == AnimState::Dodge || (data.throw && !self.is_grounded) {
+        // 回避はすべての技に有効
+        if self.state == AnimState::Dodge {
+            return true;
+        }
+        // 突進の移動中は通常技に対して無敵（闘魂必殺は回避でしか防げない）
+        if self.state == AnimState::Dash && !mv.is_tokon() {
             return false;
         }
-        if self.state == AnimState::Guard && !data.throw {
+        // 通常の投げ技は空中の相手に当たらない
+        if data.throw && !mv.is_tokon() && !self.is_grounded {
+            return false;
+        }
+        // ガードは通常技（投げを含む）に有効
+        if self.state == AnimState::Guard && !mv.is_tokon() {
             self.x += 15.0 * attacker_direction;
+            return true;
+        }
+        // 闘魂必殺を出している最中は、ダメージを受けても技が止まらない
+        if matches!(self.state, AnimState::Attack(own) if own.is_tokon()) {
+            self.stamina = (self.stamina - data.damage).max(0.0);
             return true;
         }
 
@@ -506,7 +535,7 @@ impl Fighter {
         self.attack_started = true;
         self.dash_window = 0.0;
         self.add_spirit(mv.data().spirit);
-        if matches!(mv, Move::TokonOsoto | Move::TokonOgoshi) {
+        if mv.is_tokon() {
             self.spirit = 0.0;
         }
     }
@@ -565,7 +594,7 @@ impl Fighter {
                 self.dash_window = 0.0;
             } else if input.dash && self.is_grounded {
                 self.state = AnimState::Dash;
-                self.state_timer = 0.2;
+                self.state_timer = 0.3;
                 self.dash_window = 0.6;
             } else if self.state != AnimState::Dash {
                 if input.guard && self.is_grounded {
@@ -590,14 +619,19 @@ impl Fighter {
         self.apply_physics(dt);
 
         // 相手の目の前まで来たら、それ以上踏み込まない（すり抜け防止）
-        let close = (opponent_x - self.x).abs() < 70.0;
+        let gap = ((opponent_x - self.x).abs() - RUSH_STOP).max(0.0);
 
         match self.state {
             AnimState::Attack(mv) => {
                 let data = mv.data();
-                // 当たるまでは踏み込む
-                if self.current_frame < 3 && !self.attack_has_hit && !close {
-                    self.x += data.lunge * dt * self.direction();
+                if mv.is_tokon() {
+                    // 出始めは相手を追いかける
+                    if self.current_frame < 2 {
+                        self.facing_left = opponent_x < self.x;
+                        self.x += (RUSH_SPEED * dt).min(gap) * self.direction();
+                    }
+                } else if self.current_frame < 3 && !self.attack_has_hit {
+                    self.x += (data.lunge * dt).min(gap) * self.direction();
                 }
                 self.anim_timer += dt;
                 if self.anim_timer >= data.frame_time {
@@ -609,11 +643,17 @@ impl Fighter {
                     }
                 }
             }
-            AnimState::Dash | AnimState::Dodge => {
-                let velocity = if self.state == AnimState::Dash { 700.0 } else { -350.0 };
-                if !(self.state == AnimState::Dash && close) {
-                    self.x += velocity * dt * self.direction();
+            AnimState::Dash => {
+                let step = (RUSH_SPEED * dt).min(gap);
+                self.x += step * self.direction();
+                self.state_timer -= dt;
+                // 相手の目の前に着いたら終了
+                if step >= gap || self.state_timer <= 0.0 {
+                    self.state = AnimState::Idle;
                 }
+            }
+            AnimState::Dodge => {
+                self.x -= 350.0 * dt * self.direction();
                 self.state_timer -= dt;
                 if self.state_timer <= 0.0 {
                     self.state = AnimState::Idle;
@@ -698,7 +738,8 @@ impl Fighter {
             color.g *= 0.75 + 0.25 * (get_time() * 10.0).sin() as f32;
             color.b *= 0.5;
         }
-        if self.state == AnimState::Dodge {
+        // 回避中と突進中は半透明
+        if matches!(self.state, AnimState::Dodge | AnimState::Dash) {
             color.a = 0.45;
         }
 
@@ -790,17 +831,24 @@ async fn main() {
             }
         }
 
-        // 2. 当たり判定チェック（両方向）
-        if !player1.attack_has_hit {
-            if let Some((mv, hitbox)) = player1.get_attack() {
-                if hitbox.overlaps(&player2.get_hurtbox()) {
+        // 2. 当たり判定チェック（先に両方調べて、1P・2Pのどちらも優先しない）
+        let hit1 = player1.get_attack().filter(|(_, hitbox)| {
+            !player1.attack_has_hit && hitbox.overlaps(&player2.get_hurtbox())
+        });
+        let hit2 = player2.get_attack().filter(|(_, hitbox)| {
+            !player2.attack_has_hit && hitbox.overlaps(&player1.get_hurtbox())
+        });
+        match (hit1, hit2) {
+            // 通常技同士が同時に当たったら相殺
+            (Some((mv1, _)), Some((mv2, _))) if !mv1.is_tokon() && !mv2.is_tokon() => {
+                player1.attack_has_hit = true;
+                player2.attack_has_hit = true;
+            }
+            _ => {
+                if let Some((mv, _)) = hit1 {
                     player1.attack_has_hit = player2.take_hit(mv, player1.direction());
                 }
-            }
-        }
-        if !player2.attack_has_hit {
-            if let Some((mv, hitbox)) = player2.get_attack() {
-                if hitbox.overlaps(&player1.get_hurtbox()) {
+                if let Some((mv, _)) = hit2 {
                     player2.attack_has_hit = player1.take_hit(mv, player2.direction());
                 }
             }
