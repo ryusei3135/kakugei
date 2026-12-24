@@ -6,11 +6,48 @@ use symphonia::core::errors::Error as AudioError;
 use symphonia::core::io::MediaSourceStream;
 
 #[derive(PartialEq, Clone, Copy)]
+enum Move {
+    Punch,       // G      殴り
+    Kick,        // K      蹴り
+    Osoto,       // →K     大外
+    Ogoshi,      // ←K     大腰
+    Seoi,        // ←G     背負投
+    TokonOsoto,  // →→+→K  闘魂必殺
+    TokonOgoshi, // →→+←K  闘魂必殺
+}
+
+// 技の性能
+struct MoveData {
+    frame_time: f32, // 1コマの秒数
+    reach: f32,
+    damage: f32,
+    spirit: f32,  // 技を出したときに増える精神力
+    lunge: f32,   // 当たるまで前に進む速さ
+    throw: bool,  // 投げ技（ガード不可・地上の相手のみ・打ち上げる）
+}
+
+impl Move {
+    fn data(self) -> MoveData {
+        let (frame_time, reach, damage, spirit, lunge, throw) = match self {
+            Move::Punch => (0.07, 65.0, 8.0, 6.0, 0.0, false),
+            Move::Kick => (0.09, 75.0, 12.0, 8.0, 0.0, false),
+            Move::Osoto => (0.11, 40.0, 18.0, 12.0, 120.0, true),
+            Move::Ogoshi => (0.11, 40.0, 18.0, 12.0, 60.0, true),
+            Move::Seoi => (0.13, 40.0, 22.0, 14.0, 0.0, true),
+            Move::TokonOsoto => (0.14, 60.0, 35.0, 0.0, 450.0, true),
+            Move::TokonOgoshi => (0.14, 60.0, 40.0, 0.0, 350.0, true),
+        };
+        MoveData { frame_time, reach, damage, spirit, lunge, throw }
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
 enum AnimState {
     Idle,
     Walk,
-    Punch,
-    HighKick,
+    Attack(Move),
+    Dash,  // →→ 突進
+    Dodge, // ←← 回避
     Guard, // Shiftで防御（hit_pose_1）
     Hit,   // 攻撃を食らった状態（hit_pose_2）
 }
@@ -20,99 +57,106 @@ struct FighterTextures {
     idle: Vec<Texture2D>,
     walk: Vec<Texture2D>,
     punch: Vec<Texture2D>,
-    high_kick: Vec<Texture2D>,
-    guard: Texture2D, // hit_pose_1
-    hit: Texture2D,   // hit_pose_2
+    kick: Vec<Texture2D>,
+    osoto: Vec<Texture2D>,
+    ogoshi: Vec<Texture2D>,
+    tokon_osoto: Vec<Texture2D>,
+    tokon_ogoshi: Vec<Texture2D>,
+    guard: Texture2D,
+    hit: Texture2D,
+}
+
+async fn load_image(name: &str) -> Texture2D {
+    let tex = load_texture(&format!("assets/{}.png", name)).await.unwrap();
+    tex.set_filter(FilterMode::Nearest);
+    tex
+}
+
+// name_frame_01.png ～ name_frame_04.png を読み込む
+async fn load_frames(name: &str) -> Vec<Texture2D> {
+    let mut frames = Vec::new();
+    for i in 1..=4 {
+        frames.push(load_image(&format!("{}_frame_{:02}", name, i)).await);
+    }
+    frames
 }
 
 impl FighterTextures {
     async fn load() -> Self {
-        let idle = vec![
-            load_texture("assets/01_idle_1.png").await.unwrap(),
-            load_texture("assets/02_idle_2.png").await.unwrap(),
-        ];
-        let walk = vec![
-            load_texture("assets/04_walk_1.png").await.unwrap(),
-            load_texture("assets/05_walk_2.png").await.unwrap(),
-        ];
-        let punch = vec![
-            load_texture("assets/06_punch_1.png").await.unwrap(),
-            load_texture("assets/07_punch_2.png").await.unwrap(),
-        ];
-        let high_kick = vec![
-            load_texture("assets/08_high_kick_1.png").await.unwrap(),
-            load_texture("assets/09_high_kick_2.png").await.unwrap(),
-            load_texture("assets/10_high_kick_3.png").await.unwrap(),
-        ];
-
-        // ※ファイル名に番号（11_など）が付いている場合はここを書き換えてください
-        let guard = load_texture("assets/hit_pose_1.png").await.unwrap();
-        let hit = load_texture("assets/hit_pose_2.png").await.unwrap();
-
-        for tex in idle
-            .iter()
-            .chain(walk.iter())
-            .chain(punch.iter())
-            .chain(high_kick.iter())
-            .chain(std::iter::once(&guard))
-            .chain(std::iter::once(&hit))
-        {
-            tex.set_filter(FilterMode::Nearest);
-        }
-
         Self {
-            idle,
-            walk,
-            punch,
-            high_kick,
-            guard,
-            hit,
+            idle: vec![load_image("01_idle_1").await, load_image("02_idle_2").await],
+            walk: vec![load_image("04_walk_1").await, load_image("05_walk_2").await],
+            punch: load_frames("02_punch_kumite").await,
+            kick: load_frames("01_kick_sweep").await,
+            osoto: load_frames("03_rush_osotogari").await,
+            ogoshi: load_frames("04_rush_ogoshi").await,
+            tokon_osoto: load_frames("06_tokon_ouchigari").await,
+            tokon_ogoshi: load_frames("05_tokon_ogoshi").await,
+            guard: load_image("hit_pose_1").await,
+            hit: load_image("hit_pose_2").await,
         }
     }
 }
 
-// 1フレーム分の操作入力（キーボードとCPUで共通）
+const SPIRIT_MAX: f32 = 100.0; // 満タンで闘魂状態
+const PINCH_STAMINA: f32 = 35.0; // これ以下はピンチ
+const PINCH_SPIRIT: f32 = 6.0; // ピンチ中に1秒で増える精神力
+
+// 1フレーム分の操作入力（forward/back は自分の向きが基準）
 #[derive(Default, Clone, Copy)]
 struct Input {
-    left: bool,
-    right: bool,
-    jump: bool,  // 押した瞬間だけ true
-    punch: bool, // 押した瞬間だけ true
-    kick: bool,  // 押した瞬間だけ true
-    guard: bool, // 押している間 true
+    forward: bool,
+    back: bool,
+    dash: bool,  // →→
+    dodge: bool, // ←←
+    jump: bool,
+    punch: bool,
+    kick: bool,
+    guard: bool,
 }
 
-impl Input {
-    // キー割り当て（1P = A/D/Space/W/Q/LeftShift、2P = 矢印キー/K/L/RightShift）
-    fn from_keyboard(is_player1: bool) -> Self {
-        let (left, right, jump, punch, kick, guard) = if is_player1 {
-            (
-                KeyCode::A,
-                KeyCode::D,
-                KeyCode::Space,
-                KeyCode::W,
-                KeyCode::Q,
-                KeyCode::LeftShift,
-            )
-        } else {
-            (
-                KeyCode::Left,
-                KeyCode::Right,
-                KeyCode::Up,
-                KeyCode::K,
-                KeyCode::L,
-                KeyCode::RightShift,
-            )
-        };
+// 方向キーの2回押しを判定する
+#[derive(Default)]
+struct Keyboard {
+    last_forward: Option<bool>,
+    since_tap: f32,
+}
 
-        Self {
-            left: is_key_down(left),
-            right: is_key_down(right),
+impl Keyboard {
+    const DOUBLE_TAP: f32 = 0.25;
+
+    // 1P = ←→↑ / G / K / RightShift、2P = A D W / F / R / LeftShift
+    fn read(&mut self, dt: f32, is_player1: bool, facing_left: bool) -> Input {
+        let [left, right, jump, punch, kick, guard] = if is_player1 {
+            [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::G, KeyCode::K, KeyCode::RightShift]
+        } else {
+            [KeyCode::A, KeyCode::D, KeyCode::W, KeyCode::F, KeyCode::R, KeyCode::LeftShift]
+        };
+        let (fwd, back) = if facing_left { (left, right) } else { (right, left) };
+        let mut input = Input {
+            forward: is_key_down(fwd),
+            back: is_key_down(back),
             jump: is_key_pressed(jump),
             punch: is_key_pressed(punch),
             kick: is_key_pressed(kick),
             guard: is_key_down(guard),
+            ..Default::default()
+        };
+
+        self.since_tap += dt;
+        for (key, is_forward) in [(fwd, true), (back, false)] {
+            if is_key_pressed(key) {
+                if self.last_forward == Some(is_forward) && self.since_tap <= Self::DOUBLE_TAP {
+                    input.dash = is_forward;
+                    input.dodge = !is_forward;
+                    self.last_forward = None;
+                } else {
+                    self.last_forward = Some(is_forward);
+                    self.since_tap = 0.0;
+                }
+            }
         }
+        input
     }
 }
 
@@ -121,24 +165,23 @@ enum AiAction {
     Wait,
     Approach,
     Retreat,
-    Punch,
-    Kick,
+    Attack(Move),
+    Special,
 }
 
 // CPUの思考
 struct Ai {
     action: AiAction,
-    think_timer: f32,         // 次に行動を選び直すまでの時間
-    guard_timer: f32,         // ガードを続ける残り時間
-    saw_opponent_attack: bool, // 1回の攻撃につきガード判定は1回だけ
+    think_timer: f32,
+    guard_timer: f32,
+    saw_opponent_attack: bool,
 }
 
 impl Ai {
     // 強さの調整用
-    const GUARD_CHANCE: f32 = 0.4; // 相手の攻撃をガードする確率
-    const THINK_MIN: f32 = 0.15; // 行動を選び直す間隔（短いほど強い）
-    const THINK_MAX: f32 = 0.4;
-    const ATTACK_RANGE: f32 = 120.0; // この距離以内なら攻撃が届く
+    const GUARD_CHANCE: f32 = 0.3;
+    const DODGE_CHANCE: f32 = 0.2;
+    const ATTACK_RANGE: f32 = 100.0;
 
     fn new() -> Self {
         Self {
@@ -151,82 +194,76 @@ impl Ai {
 
     fn think(&mut self, dt: f32, me: &Fighter, opponent: &Fighter) -> Input {
         let mut input = Input::default();
-        let dx = opponent.x - me.x;
-        let distance = dx.abs();
-
+        let distance = (opponent.x - me.x).abs();
         self.think_timer -= dt;
         self.guard_timer -= dt;
 
-        // 相手が近くで攻撃を始めたら、一定確率でガードする
         if !opponent.is_attacking() {
             self.saw_opponent_attack = false;
-        } else if !self.saw_opponent_attack && distance < Self::ATTACK_RANGE + 30.0 {
+        } else if !self.saw_opponent_attack && distance < Self::ATTACK_RANGE + 50.0 {
             self.saw_opponent_attack = true;
-            if rand::gen_range(0.0, 1.0) < Self::GUARD_CHANCE {
+            let roll = rand::gen_range(0.0, 1.0);
+            if roll < Self::DODGE_CHANCE {
+                input.dodge = true;
+                return input;
+            } else if roll < Self::DODGE_CHANCE + Self::GUARD_CHANCE {
                 self.guard_timer = 0.35;
             }
         }
 
-        // 被弾中・攻撃中は操作できない
         if me.state == AnimState::Hit || me.is_attacking() {
             return input;
         }
-
         if self.guard_timer > 0.0 {
             input.guard = true;
             return input;
         }
 
         if self.think_timer <= 0.0 {
-            self.think_timer = rand::gen_range(Self::THINK_MIN, Self::THINK_MAX);
+            self.think_timer = rand::gen_range(0.2, 0.45);
             let roll: f32 = rand::gen_range(0.0, 1.0);
-
-            self.action = if distance > Self::ATTACK_RANGE {
-                // 遠い：主に近づく
-                if roll < 0.8 {
-                    AiAction::Approach
-                } else {
-                    AiAction::Wait
+            self.action = if me.is_tokon() && distance < 220.0 {
+                input.dash = true;
+                AiAction::Special
+            } else if distance > Self::ATTACK_RANGE {
+                if distance > 250.0 && roll < 0.2 {
+                    input.dash = true;
                 }
-            } else if roll < 0.35 {
-                AiAction::Punch
-            } else if roll < 0.6 {
-                AiAction::Kick
-            } else if roll < 0.8 {
-                AiAction::Retreat
+                if roll < 0.8 { AiAction::Approach } else { AiAction::Wait }
             } else {
-                AiAction::Wait
+                match (roll * 8.0) as u32 {
+                    0 | 1 => AiAction::Attack(Move::Punch),
+                    2 => AiAction::Attack(Move::Kick),
+                    3 => AiAction::Attack(Move::Osoto),
+                    4 => AiAction::Attack(Move::Ogoshi),
+                    5 => AiAction::Attack(Move::Seoi),
+                    6 => AiAction::Retreat,
+                    _ => AiAction::Wait,
+                }
             };
-
-            // たまにジャンプ
-            input.jump = rand::gen_range(0.0, 1.0) < 0.05;
         }
 
-        let toward_right = dx > 0.0;
         match self.action {
             AiAction::Wait => {}
-            AiAction::Approach => {
-                // 近づきすぎたら止まる
-                if distance > Self::ATTACK_RANGE - 20.0 {
-                    input.right = toward_right;
-                    input.left = !toward_right;
-                }
-            }
-            AiAction::Retreat => {
-                input.right = !toward_right;
-                input.left = toward_right;
-            }
-            AiAction::Punch | AiAction::Kick => {
-                // 相手の方を向いてから攻撃する
-                input.right = toward_right;
-                input.left = !toward_right;
-                input.punch = matches!(self.action, AiAction::Punch);
-                input.kick = matches!(self.action, AiAction::Kick);
-                // 攻撃は1回だけ
+            AiAction::Approach => input.forward = distance > Self::ATTACK_RANGE - 30.0,
+            AiAction::Retreat => input.back = true,
+            AiAction::Attack(mv) => {
+                input.punch = matches!(mv, Move::Punch | Move::Seoi);
+                input.kick = !input.punch;
+                input.forward = mv == Move::Osoto;
+                input.back = matches!(mv, Move::Ogoshi | Move::Seoi);
                 self.action = AiAction::Wait;
             }
+            AiAction::Special => {
+                // 突進した次のフレーム以降に K を入力する
+                if me.dash_window > 0.0 && !input.dash {
+                    input.kick = true;
+                    input.forward = rand::gen_range(0.0, 1.0) < 0.5;
+                    input.back = !input.forward;
+                    self.action = AiAction::Wait;
+                }
+            }
         }
-
         input
     }
 }
@@ -234,15 +271,13 @@ impl Ai {
 // スタミナの調整用
 const STAMINA_MAX: f32 = 100.0;
 const STAMINA_RECOVERY: f32 = 4.0; // 1秒あたりの回復量
-const PUNCH_DAMAGE: f32 = 10.0;
-const KICK_DAMAGE: f32 = 18.0;
 
 // gauge.png 内の位置（画像のピクセル単位）
 const GAUGE_FRAME: Rect = Rect { x: 77.0, y: 215.0, w: 2018.0, h: 255.0 }; // 余白を除いた枠全体
 const GAUGE_INNER: Rect = Rect { x: 160.0, y: 265.0, w: 1853.0, h: 151.0 }; // 中身を塗る範囲
 
 // スタミナゲージを描画する。from_right が true なら右端を基準に残量を表示
-fn draw_gauge(frame: &Texture2D, x: f32, y: f32, width: f32, ratio: f32, from_right: bool) {
+fn draw_gauge(frame: &Texture2D, x: f32, y: f32, width: f32, ratio: f32, from_right: bool, color: Color) {
     let scale = width / GAUGE_FRAME.w;
     let inner_x = x + (GAUGE_INNER.x - GAUGE_FRAME.x) * scale;
     let inner_y = y + (GAUGE_INNER.y - GAUGE_FRAME.y) * scale;
@@ -253,7 +288,7 @@ fn draw_gauge(frame: &Texture2D, x: f32, y: f32, width: f32, ratio: f32, from_ri
     let fill_w = inner_w * ratio.clamp(0.0, 1.0);
     let fill_x = if from_right { inner_x + inner_w - fill_w } else { inner_x };
     draw_rectangle(inner_x, inner_y, inner_w, inner_h, Color::new(0.15, 0.15, 0.15, 0.8));
-    draw_rectangle(fill_x, inner_y, fill_w, inner_h, ORANGE);
+    draw_rectangle(fill_x, inner_y, fill_w, inner_h, color);
 
     draw_texture_ex(
         frame,
@@ -361,6 +396,10 @@ struct Fighter {
     hit_stun_timer: f32,  // 被弾硬直の残り時間
     attack_has_hit: bool, // 1回の攻撃で多段ヒットしないためのフラグ
     tint: Color,          // 自分と敵を区別するための色調
+    spirit: f32,          // 精神力
+    state_timer: f32,     // 突進・回避の残り時間
+    dash_window: f32,     // 突進後、必殺技を受け付ける残り時間
+    dodge_cooldown: f32,
     stamina: f32,
     attack_started: bool, // このフレームで攻撃を出したか（効果音用）
 }
@@ -383,45 +422,47 @@ impl Fighter {
             hit_stun_timer: 0.0,
             attack_has_hit: false,
             tint,
+            spirit: 0.0,
+            state_timer: 0.0,
+            dash_window: 0.0,
+            dodge_cooldown: 0.0,
             stamina: STAMINA_MAX,
             attack_started: false,
         }
     }
 
     fn is_attacking(&self) -> bool {
-        matches!(self.state, AnimState::Punch | AnimState::HighKick)
+        matches!(self.state, AnimState::Attack(_))
     }
 
-    // 攻撃の当たり判定（ヒットボックス）を返す
-    fn get_attack_hitbox(&self) -> Option<Rect> {
-        if !self.is_attacking() {
-            return None;
-        }
-        // 攻撃の最後のコマ（拳や足が伸びきった瞬間）だけ当たり判定を出す
-        let is_active_frame = match self.state {
-            AnimState::Punch => self.current_frame == 1,
-            AnimState::HighKick => self.current_frame == 2,
-            _ => false,
-        };
-        if !is_active_frame {
-            return None;
-        }
+    fn is_tokon(&self) -> bool {
+        self.spirit >= SPIRIT_MAX
+    }
 
-        let reach = 50.0; // 攻撃のリーチ
+    fn add_spirit(&mut self, amount: f32) {
+        self.spirit = (self.spirit + amount).min(SPIRIT_MAX);
+    }
+
+    fn direction(&self) -> f32 {
+        if self.facing_left { -1.0 } else { 1.0 }
+    }
+
+    // 出している技と、当たり判定（攻撃の3コマ目。殴りは2～3コマ目）
+    fn get_attack(&self) -> Option<(Move, Rect)> {
+        let AnimState::Attack(mv) = self.state else {
+            return None;
+        };
+        let active = self.current_frame == 2 || (mv == Move::Punch && self.current_frame == 1);
+        if !active {
+            return None;
+        }
+        let reach = mv.data().reach;
         let hit_x = if self.facing_left {
-            self.x - reach + 20.0
+            self.x + 40.0 - reach
         } else {
-            self.x + self.width - 20.0
+            self.x + self.width - 40.0
         };
-        Some(Rect::new(hit_x, self.y + 20.0, reach, self.height - 40.0))
-    }
-
-    fn attack_damage(&self) -> f32 {
-        match self.state {
-            AnimState::Punch => PUNCH_DAMAGE,
-            AnimState::HighKick => KICK_DAMAGE,
-            _ => 0.0,
-        }
+        Some((mv, Rect::new(hit_x, self.y + 20.0, reach, self.height - 40.0)))
     }
 
     // 体の当たり判定（食らい判定）
@@ -429,33 +470,74 @@ impl Fighter {
         Rect::new(self.x + 24.0, self.y + 10.0, self.width - 48.0, self.height - 10.0)
     }
 
-    // 攻撃を受けたときの処理
-    fn take_hit(&mut self, attacker_facing_left: bool, damage: f32) {
-        // Shiftガード中なら攻撃を無効化（少しだけ後ろに押し戻す）
-        if self.state == AnimState::Guard {
-            let push = if attacker_facing_left { -15.0 } else { 15.0 };
-            self.x += push;
-            return;
+    // 攻撃が当たったら true を返す（回避されたら false）
+    fn take_hit(&mut self, mv: Move, attacker_direction: f32) -> bool {
+        let data = mv.data();
+        if self.state == AnimState::Dodge || (data.throw && !self.is_grounded) {
+            return false;
+        }
+        if self.state == AnimState::Guard && !data.throw {
+            self.x += 15.0 * attacker_direction;
+            return true;
         }
 
-        // スタミナを減らす（0未満にはしない）
-        self.stamina = (self.stamina - damage).max(0.0);
-
-        // ガードしていなければ被弾状態（hit_pose_2）にしてノックバック
+        self.stamina = (self.stamina - data.damage).max(0.0);
+        self.add_spirit(data.damage * 0.5);
         self.state = AnimState::Hit;
-        self.hit_stun_timer = 0.35; // 0.35秒間 hit_pose_2 を表示
         self.current_frame = 0;
-        let knockback = if attacker_facing_left { -40.0 } else { 40.0 };
-        self.x += knockback;
+        self.dash_window = 0.0;
+        if data.throw {
+            self.hit_stun_timer = 0.7;
+            self.vy = -350.0;
+            self.is_grounded = false;
+            self.x += 80.0 * attacker_direction;
+        } else {
+            self.hit_stun_timer = 0.35;
+            self.x += 30.0 * attacker_direction;
+        }
+        true
     }
 
-    fn update(&mut self, dt: f32, textures: &FighterTextures, input: Input) {
+    fn start_move(&mut self, mv: Move) {
+        self.state = AnimState::Attack(mv);
+        self.current_frame = 0;
+        self.anim_timer = 0.0;
+        self.attack_has_hit = false;
+        self.attack_started = true;
+        self.dash_window = 0.0;
+        self.add_spirit(mv.data().spirit);
+        if matches!(mv, Move::TokonOsoto | Move::TokonOgoshi) {
+            self.spirit = 0.0;
+        }
+    }
+
+    // 入力されたコマンドから技を決める
+    fn choose_move(&self, input: Input) -> Option<Move> {
+        let special = self.is_tokon() && self.dash_window > 0.0;
+        if input.kick {
+            Some(if input.forward {
+                if special { Move::TokonOsoto } else { Move::Osoto }
+            } else if input.back {
+                if special { Move::TokonOgoshi } else { Move::Ogoshi }
+            } else {
+                Move::Kick
+            })
+        } else if input.punch {
+            Some(if input.back { Move::Seoi } else { Move::Punch })
+        } else {
+            None
+        }
+    }
+
+    fn update(&mut self, dt: f32, textures: &FighterTextures, input: Input, opponent_x: f32) {
         self.attack_started = false;
-
-        // スタミナは時間経過で回復
         self.stamina = (self.stamina + STAMINA_RECOVERY * dt).min(STAMINA_MAX);
+        if self.stamina <= PINCH_STAMINA {
+            self.add_spirit(PINCH_SPIRIT * dt);
+        }
+        self.dash_window -= dt;
+        self.dodge_cooldown -= dt;
 
-        // 1. 被弾硬直中の処理（操作不能）
         if self.state == AnimState::Hit {
             self.hit_stun_timer -= dt;
             if self.hit_stun_timer <= 0.0 {
@@ -468,94 +550,97 @@ impl Fighter {
 
         let mut is_moving = false;
 
-        // 2. 攻撃中でない場合の行動入力
-        if !self.is_attacking() {
-            if input.guard && self.is_grounded {
-                // Shift押下中はガード状態（hit_pose_1）
-                self.state = AnimState::Guard;
-            } else {
-                if self.state == AnimState::Guard {
-                    self.state = AnimState::Idle;
-                }
+        if !self.is_attacking() && self.state != AnimState::Dodge {
+            // 常に相手の方を向く（突進中は向きを変えない）
+            if self.state != AnimState::Dash {
+                self.facing_left = opponent_x < self.x;
+            }
 
-                // 左右移動
-                if input.right {
-                    self.x += self.speed * dt;
-                    self.facing_left = false;
-                    is_moving = true;
-                }
-                if input.left {
-                    self.x -= self.speed * dt;
-                    self.facing_left = true;
-                    is_moving = true;
-                }
-
-                // ジャンプ
-                if self.is_grounded && input.jump {
-                    self.vy = -550.0;
-                    self.is_grounded = false;
-                }
-
-                // パンチ・ハイキック開始
-                if input.punch {
-                    self.state = AnimState::Punch;
-                    self.current_frame = 0;
-                    self.anim_timer = 0.0;
-                    self.attack_has_hit = false;
-                    self.attack_started = true;
-                } else if input.kick {
-                    self.state = AnimState::HighKick;
-                    self.current_frame = 0;
-                    self.anim_timer = 0.0;
-                    self.attack_has_hit = false;
-                    self.attack_started = true;
+            if let Some(mv) = self.choose_move(input) {
+                self.start_move(mv);
+            } else if input.dodge && self.is_grounded && self.dodge_cooldown <= 0.0 {
+                self.state = AnimState::Dodge;
+                self.state_timer = 0.3;
+                self.dodge_cooldown = 0.7;
+                self.dash_window = 0.0;
+            } else if input.dash && self.is_grounded {
+                self.state = AnimState::Dash;
+                self.state_timer = 0.2;
+                self.dash_window = 0.6;
+            } else if self.state != AnimState::Dash {
+                if input.guard && self.is_grounded {
+                    self.state = AnimState::Guard;
+                } else {
+                    if self.state == AnimState::Guard {
+                        self.state = AnimState::Idle;
+                    }
+                    if input.forward != input.back {
+                        let sign = if input.forward { 1.0 } else { -1.0 };
+                        self.x += self.speed * dt * sign * self.direction();
+                        is_moving = true;
+                    }
+                    if self.is_grounded && input.jump {
+                        self.vy = -550.0;
+                        self.is_grounded = false;
+                    }
                 }
             }
         }
 
         self.apply_physics(dt);
 
-        // 3. アニメーション進行
-        if self.is_attacking() {
-            let frame_count = match self.state {
-                AnimState::Punch => textures.punch.len(),
-                AnimState::HighKick => textures.high_kick.len(),
-                _ => 1,
-            };
+        // 相手の目の前まで来たら、それ以上踏み込まない（すり抜け防止）
+        let close = (opponent_x - self.x).abs() < 70.0;
 
-            self.anim_timer += dt;
-            if self.anim_timer >= self.anim_interval {
-                self.anim_timer -= self.anim_interval;
-                self.current_frame += 1;
-
-                if self.current_frame >= frame_count {
-                    self.state = AnimState::Idle;
-                    self.current_frame = 0;
+        match self.state {
+            AnimState::Attack(mv) => {
+                let data = mv.data();
+                // 当たるまでは踏み込む
+                if self.current_frame < 3 && !self.attack_has_hit && !close {
+                    self.x += data.lunge * dt * self.direction();
+                }
+                self.anim_timer += dt;
+                if self.anim_timer >= data.frame_time {
+                    self.anim_timer -= data.frame_time;
+                    self.current_frame += 1;
+                    if self.current_frame >= 4 {
+                        self.state = AnimState::Idle;
+                        self.current_frame = 0;
+                    }
                 }
             }
-        } else if self.state != AnimState::Guard {
-            let next_state = if is_moving && self.is_grounded {
-                AnimState::Walk
-            } else {
-                AnimState::Idle
-            };
-
-            if self.state != next_state {
-                self.state = next_state;
-                self.current_frame = 0;
-                self.anim_timer = 0.0;
+            AnimState::Dash | AnimState::Dodge => {
+                let velocity = if self.state == AnimState::Dash { 700.0 } else { -350.0 };
+                if !(self.state == AnimState::Dash && close) {
+                    self.x += velocity * dt * self.direction();
+                }
+                self.state_timer -= dt;
+                if self.state_timer <= 0.0 {
+                    self.state = AnimState::Idle;
+                }
             }
-
-            let frame_count = match self.state {
-                AnimState::Idle => textures.idle.len(),
-                AnimState::Walk => textures.walk.len(),
-                _ => 1,
-            };
-
-            self.anim_timer += dt;
-            while self.anim_timer >= self.anim_interval {
-                self.anim_timer -= self.anim_interval;
-                self.current_frame = (self.current_frame + 1) % frame_count;
+            AnimState::Guard | AnimState::Hit => {}
+            AnimState::Idle | AnimState::Walk => {
+                let next_state = if is_moving && self.is_grounded {
+                    AnimState::Walk
+                } else {
+                    AnimState::Idle
+                };
+                if self.state != next_state {
+                    self.state = next_state;
+                    self.current_frame = 0;
+                    self.anim_timer = 0.0;
+                }
+                let frame_count = if self.state == AnimState::Walk {
+                    textures.walk.len()
+                } else {
+                    textures.idle.len()
+                };
+                self.anim_timer += dt;
+                while self.anim_timer >= self.anim_interval {
+                    self.anim_timer -= self.anim_interval;
+                    self.current_frame = (self.current_frame + 1) % frame_count;
+                }
             }
         }
     }
@@ -578,23 +663,53 @@ impl Fighter {
     }
 
     fn draw(&self, textures: &FighterTextures) {
-        let tex = match self.state {
-            AnimState::Idle => &textures.idle[self.current_frame],
-            AnimState::Walk => &textures.walk[self.current_frame],
-            AnimState::Punch => &textures.punch[self.current_frame],
-            AnimState::HighKick => &textures.high_kick[self.current_frame],
-            AnimState::Guard => &textures.guard, // hit_pose_1
-            AnimState::Hit => &textures.hit,     // hit_pose_2
+        // true は新しい技の画像（縦長なので比率を保って描く）
+        let (tex, new_art) = match self.state {
+            AnimState::Idle => (&textures.idle[self.current_frame], false),
+            AnimState::Walk => (&textures.walk[self.current_frame], false),
+            AnimState::Attack(mv) => {
+                let frames = match mv {
+                    Move::Punch => &textures.punch,
+                    Move::Kick => &textures.kick,
+                    Move::Osoto => &textures.osoto,
+                    // 背負投の画像はないので大腰を流用
+                    Move::Ogoshi | Move::Seoi => &textures.ogoshi,
+                    Move::TokonOsoto => &textures.tokon_osoto,
+                    Move::TokonOgoshi => &textures.tokon_ogoshi,
+                };
+                (&frames[self.current_frame], true)
+            }
+            AnimState::Dash => (&textures.osoto[0], true),
+            AnimState::Dodge => (&textures.ogoshi[0], true),
+            AnimState::Guard => (&textures.guard, false),
+            AnimState::Hit => (&textures.hit, false),
         };
+
+        let size = if new_art {
+            vec2(tex.width(), tex.height()) * 0.54
+        } else {
+            vec2(self.width, self.height)
+        };
+        // 新しい画像は下に約8pxの余白がある
+        let foot_margin = if new_art { 8.0 * 0.54 } else { 0.0 };
+
+        let mut color = self.tint;
+        if self.is_tokon() {
+            color.g *= 0.75 + 0.25 * (get_time() * 10.0).sin() as f32;
+            color.b *= 0.5;
+        }
+        if self.state == AnimState::Dodge {
+            color.a = 0.45;
+        }
 
         draw_texture_ex(
             tex,
-            self.x,
-            self.y,
-            self.tint,
+            self.x + (self.width - size.x) / 2.0,
+            self.y + self.height - size.y + foot_margin,
+            color,
             DrawTextureParams {
                 flip_x: self.facing_left,
-                dest_size: Some(vec2(self.width, self.height)),
+                dest_size: Some(size),
                 ..Default::default()
             },
         );
@@ -623,6 +738,8 @@ async fn main() {
     let mut vs_cpu = true; // F1で 対CPU / 2人対戦 を切り替え
 
     let mut game_state = GameState::Waiting;
+    let mut keyboard1 = Keyboard::default();
+    let mut keyboard2 = Keyboard::default();
 
     loop {
         let dt = get_frame_time();
@@ -652,7 +769,7 @@ async fn main() {
         // 対戦中以外はキー入力もCPUも受け付けない（空の入力を渡す）
         let playing = game_state == GameState::Playing;
         let input1 = if playing {
-            Input::from_keyboard(true)
+            keyboard1.read(dt, true, player1.facing_left)
         } else {
             Input::default()
         };
@@ -661,33 +778,30 @@ async fn main() {
         } else if vs_cpu {
             ai.think(dt, &player2, &player1)
         } else {
-            Input::from_keyboard(false)
+            keyboard2.read(dt, false, player2.facing_left)
         };
-        player1.update(dt, &textures, input1);
-        player2.update(dt, &textures, input2);
+        player1.update(dt, &textures, input1, player2.x);
+        player2.update(dt, &textures, input2, player1.x);
 
-        // 攻撃を出したら、2種類の音のどちらかをランダムに再生
         for fighter in [&player1, &player2] {
             if fighter.attack_started {
                 let index = rand::gen_range(0, punch_sounds.len());
                 play_sound_once(&punch_sounds[index]);
             }
         }
-        // 2. 攻撃の当たり判定チェック（自分 -> 敵）
+
+        // 2. 当たり判定チェック（両方向）
         if !player1.attack_has_hit {
-            if let Some(hitbox) = player1.get_attack_hitbox() {
+            if let Some((mv, hitbox)) = player1.get_attack() {
                 if hitbox.overlaps(&player2.get_hurtbox()) {
-                    player2.take_hit(player1.facing_left, player1.attack_damage());
-                    player1.attack_has_hit = true;
+                    player1.attack_has_hit = player2.take_hit(mv, player1.direction());
                 }
             }
         }
-        // 3. 攻撃の当たり判定チェック（敵 -> 自分）
         if !player2.attack_has_hit {
-            if let Some(hitbox) = player2.get_attack_hitbox() {
+            if let Some((mv, hitbox)) = player2.get_attack() {
                 if hitbox.overlaps(&player1.get_hurtbox()) {
-                    player1.take_hit(player2.facing_left, player2.attack_damage());
-                    player2.attack_has_hit = true;
+                    player2.attack_has_hit = player1.take_hit(mv, player2.direction());
                 }
             }
         }
@@ -717,24 +831,26 @@ async fn main() {
             );
         }
         // 操作ガイド表示
-        draw_text("1P (Left): A/D Move | Space Jump | W Punch | Q Kick | L-Shift Guard", 15.0, 25.0, 18.0, WHITE);
+        draw_text("1P: Arrows Move/Jump | G Punch | K Kick | Fwd+K / Back+K / Back+G Throw", 15.0, 25.0, 18.0, WHITE);
         let guide2 = if vs_cpu {
-            "2P (Right): CPU | F1: 2P mode"
+            "Fwd x2 Dash | Back x2 Dodge | R-Shift Guard | 2P: CPU (F1)"
         } else {
-            "2P (Right): Arrows Move/Jump | K Punch | L Kick | R-Shift Guard | F1: CPU mode"
+            "2P: A/D/W Move | F Punch | R Kick | L-Shift Guard (F1: CPU)"
         };
         draw_text(guide2, 15.0, 48.0, 18.0, LIGHTGRAY);
-        // スタミナゲージ（左：1P、右：2P）
+
+        // 上段：スタミナ、下段：精神力
         let gauge_w = screen_width() * 0.4;
-        draw_gauge(&gauge_texture, 15.0, 60.0, gauge_w, player1.stamina / STAMINA_MAX, false);
-        draw_gauge(
-            &gauge_texture,
-            screen_width() - gauge_w - 15.0,
-            60.0,
-            gauge_w,
-            player2.stamina / STAMINA_MAX,
-            true,
-        );
+        let spirit_w = screen_width() * 0.3;
+        for (fighter, right) in [(&player1, false), (&player2, true)] {
+            let place = |w: f32| if right { screen_width() - w - 15.0 } else { 15.0 };
+            draw_gauge(&gauge_texture, place(gauge_w), 60.0, gauge_w, fighter.stamina / STAMINA_MAX, right, ORANGE);
+            let color = if fighter.is_tokon() { RED } else { SKYBLUE };
+            draw_gauge(&gauge_texture, place(spirit_w), 104.0, spirit_w, fighter.spirit / SPIRIT_MAX, right, color);
+            if fighter.is_tokon() {
+                draw_text("TOKON!", place(100.0), 160.0, 30.0, RED);
+            }
+        }
         // 開始前のメッセージ
         let center_y = screen_height() * 0.45;
         match game_state {

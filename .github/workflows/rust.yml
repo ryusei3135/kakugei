@@ -1,0 +1,45 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      # 1. リポジトリのチェックアウト
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # 2. Rustツールチェーンのセットアップ（安定版 + 各種チェックツール）
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # 3. 依存関係のキャッシュ（2回目以降のビルドを大幅に高速化）
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      # 4. フォーマットチェック（不要な場合は削除可）
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      # 5. Linterによる静的解析（不要な場合は削除可）
+      - name: Run Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      # 6. ビルド
+      - name: Build
+        run: cargo build --verbose
+
+      # 7. テスト実行
+      - name: Run tests
+        run: cargo test --verbose
