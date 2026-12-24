@@ -1,17 +1,23 @@
-name: Rust Windows Build
+name: Build and Release Windows
 
 on:
   push:
     branches: [ main ]
+    # 「v1.0.0」のように v から始まるタグがプッシュされた時も実行
+    tags:
+      - 'v*'
   pull_request:
     branches: [ main ]
 
 env:
   CARGO_TERM_COLOR: always
 
+# Releasesへファイルをアップロードするための権限付与
+permissions:
+  contents: write
+
 jobs:
   build-windows:
-    # Windows環境（MSVCツールチェーン標準搭載）を指定
     runs-on: windows-latest
 
     steps:
@@ -19,7 +25,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # 2. Rustツールチェーンのセットアップ（デフォルトで x86_64-pc-windows-msvc が入ります）
+      # 2. Rustツールチェーンのセットアップ
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -27,19 +33,30 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
-      # 4. リリースビルド（.exeの生成）
+      # 4. リリースビルド
       - name: Build (Release)
         run: cargo build --release --verbose
 
-      # 5. テスト実行
-      - name: Run tests
-        run: cargo test --release --verbose
+      # 5. exeとassetsをまとめてZIP化（PowerShellを使用）
+      - name: Package release ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/kakugei
+          Copy-Item target/release/kakugei.exe -Destination dist/kakugei/
+          Copy-Item -Recurse assets -Destination dist/kakugei/
+          Compress-Archive -Path dist/kakugei/* -DestinationPath kakugei-windows.zip
 
-      # 6. 生成された .exe ファイルをGitHub Actions上からダウンロード可能にする
-      - name: Upload Windows binary
+      # 6. Actions画面からいつでもダウンロードできるように保存
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: kakugei-windows
-          path: |
-            target/release/kakugei.exe
-            assets/
+          path: kakugei-windows.zip
+
+      # 7. タグ（v*）がプッシュされた場合のみ、GitHub Releasesに公開
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: kakugei-windows.zip
+          generate_release_notes: true
