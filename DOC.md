@@ -13,7 +13,7 @@
 | `Keyboard` | キー入力と 2 回押しの判定 |
 | `Ai` / `AiAction` | CPU の思考 |
 | `Fighter` | 移動、技、当たり判定、被弾、描画 |
-| `GameState` | `Title` → `Countdown` → `Playing`（トレーニングは `Countdown` なし） |
+| `GameState` | `Title` → `Countdown` → `Playing` → `Ko` → `Countdown`（トレーニングは `Countdown` なし） |
 | `DamagePopup` | 受けたダメージの数字（0.8 秒表示） |
 | `draw_gauge` | ゲージの描画 |
 | `mp3_to_wav` / `load_mp3` | mp3 を WAV に変換して読み込む |
@@ -73,6 +73,10 @@
 5. 自分が闘魂必殺中: スタミナだけ減り、技は継続
 6. それ以外: 被弾。打撃は 30px、投げは 80px 後退し、投げは打ち上げる
 
+## KO
+
+`apply_damage` は、スタミナが 0 の状態でダメージを受けると `knocked_out` を立てます。0 になった直後は `exhausted_timer` の間、回復が止まります。KO 演出はズーム（1.2 秒）、暗転（1 秒）、勝利数の表示（1.2 秒）の順で、ズームは `Camera2D` を使います。相打ちは勝利数に加算しません。
+
 ## CPU（Ai）
 
 | 定数 | 値 | 意味 |
@@ -105,7 +109,7 @@ macroquad は mp3 を再生できないため、起動時に symphonia で 16bit
 
 ## 調整用の定数
 
-`BASE_G`、`BASE_K`、`POPUP_SECONDS`、`STAMINA_MAX`、`STAMINA_RECOVERY`、`SPIRIT_MAX`、`PINCH_STAMINA`、`PINCH_SPIRIT`、`RUSH_SPEED`、`RUSH_STOP`、`COUNTDOWN_SECONDS`、`Keyboard::DOUBLE_TAP`、`Ai` の定数、`Move::data()`
+`EXHAUSTED_SECONDS`、`KO_ZOOM_SECONDS`、`KO_DARK_SECONDS`、`KO_SCORE_SECONDS`、`KO_ZOOM`、`BASE_G`、`BASE_K`、`POPUP_SECONDS`、`STAMINA_MAX`、`STAMINA_RECOVERY`、`SPIRIT_MAX`、`PINCH_STAMINA`、`PINCH_SPIRIT`、`RUSH_SPEED`、`RUSH_STOP`、`COUNTDOWN_SECONDS`、`Keyboard::DOUBLE_TAP`、`Ai` の定数、`Move::data()`
 
 ## 技を追加する手順
 
@@ -117,6 +121,6 @@ macroquad は mp3 を再生できないため、起動時に symphonia で 16bit
 
 ## 未実装・制限
 
-- 勝敗判定、体力切れの処理、リスタート
+- ○本先取などの試合終了
 - 背負投の専用画像
 - 日本語フォント（画面の文字は英語）

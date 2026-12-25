@@ -60,7 +60,7 @@ enum AnimState {
     Walk,
     Attack(Move),
     Dash,  // →→ 突進
-    Dodge, // ←← 回避
+    Dodge, // ↓ 回避
     Guard, // Shiftで防御（hit_pose_1）
     Hit,   // 攻撃を食らった状態（hit_pose_2）
 }
@@ -121,7 +121,7 @@ struct Input {
     forward: bool,
     back: bool,
     dash: bool,  // →→
-    dodge: bool, // ←←
+    dodge: bool, // ↓
     jump: bool,
     punch: bool,
     kick: bool,
@@ -140,16 +140,17 @@ impl Keyboard {
 
     // 1P = ←→↑ / G / K / RightShift、2P = A D W / F / R / LeftShift
     fn read(&mut self, dt: f32, is_player1: bool, facing_left: bool) -> Input {
-        let [left, right, jump, punch, kick, guard] = if is_player1 {
-            [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::G, KeyCode::K, KeyCode::RightShift]
+        let [left, right, jump, dodge, punch, kick, guard] = if is_player1 {
+            [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down, KeyCode::G, KeyCode::K, KeyCode::RightShift]
         } else {
-            [KeyCode::A, KeyCode::D, KeyCode::W, KeyCode::F, KeyCode::R, KeyCode::LeftShift]
+            [KeyCode::A, KeyCode::D, KeyCode::W, KeyCode::S, KeyCode::F, KeyCode::R, KeyCode::LeftShift]
         };
         let (fwd, back) = if facing_left { (left, right) } else { (right, left) };
         let mut input = Input {
             forward: is_key_down(fwd),
             back: is_key_down(back),
             jump: is_key_pressed(jump),
+            dodge: is_key_pressed(dodge),
             punch: is_key_pressed(punch),
             kick: is_key_pressed(kick),
             guard: is_key_down(guard),
@@ -161,7 +162,6 @@ impl Keyboard {
             if is_key_pressed(key) {
                 if self.last_forward == Some(is_forward) && self.since_tap <= Self::DOUBLE_TAP {
                     input.dash = is_forward;
-                    input.dodge = !is_forward;
                     self.last_forward = None;
                 } else {
                     self.last_forward = Some(is_forward);
@@ -284,6 +284,7 @@ impl Ai {
 // スタミナの調整用
 const STAMINA_MAX: f32 = 100.0;
 const STAMINA_RECOVERY: f32 = 4.0; // 1秒あたりの回復量
+const EXHAUSTED_SECONDS: f32 = 3.0; // 0になったあと回復が止まる時間（この間に受けると負け）
 
 // gauge.png 内の位置（画像のピクセル単位）
 const GAUGE_FRAME: Rect = Rect { x: 77.0, y: 215.0, w: 2018.0, h: 255.0 }; // 余白を除いた枠全体
@@ -322,6 +323,7 @@ enum GameState {
     Title,          // メニュー画面
     Countdown(f32), // 開始までの残り秒数
     Playing,        // 対戦中
+    Ko(f32),        // KO演出の経過秒数
 }
 
 const COUNTDOWN_SECONDS: f32 = 3.0;
@@ -333,6 +335,12 @@ struct DamagePopup {
     amount: f32,
     timer: f32, // 残りの表示時間
 }
+
+// KO演出の時間（秒）
+const KO_ZOOM_SECONDS: f32 = 1.2; // 負けた側をズーム
+const KO_DARK_SECONDS: f32 = 1.0; // 画面を暗くする
+const KO_SCORE_SECONDS: f32 = 1.2; // 勝利数が増える
+const KO_ZOOM: f32 = 2.2;
 
 const POPUP_SECONDS: f32 = 0.8;
 const MENU: [&str; 2] = ["START", "TRAINING MODE"];
@@ -438,6 +446,8 @@ struct Fighter {
     stamina: f32,
     attack_started: bool, // このフレームで攻撃を出したか（効果音用）
     damage_taken: Option<f32>, // 受けたダメージ（数字表示用）
+    exhausted_timer: f32,      // 体力切れの残り時間
+    knocked_out: bool,
 }
 
 impl Fighter {
@@ -465,6 +475,8 @@ impl Fighter {
             stamina: STAMINA_MAX,
             attack_started: false,
             damage_taken: None,
+            exhausted_timer: 0.0,
+            knocked_out: false,
         }
     }
 
@@ -512,6 +524,19 @@ impl Fighter {
         Rect::new(self.x + 24.0, self.y + 10.0, self.width - 48.0, self.height - 10.0)
     }
 
+    // スタミナが0のときにダメージを受けると負け
+    fn apply_damage(&mut self, damage: f32) {
+        self.damage_taken = Some(damage);
+        if self.stamina <= 0.0 {
+            self.knocked_out = true;
+            return;
+        }
+        self.stamina = (self.stamina - damage).max(0.0);
+        if self.stamina <= 0.0 {
+            self.exhausted_timer = EXHAUSTED_SECONDS;
+        }
+    }
+
     // この攻撃の判定が終わった（当たった・防いだ・回避した）なら true を返す
     fn take_hit(&mut self, mv: Move, attacker_direction: f32) -> bool {
         let data = mv.data();
@@ -534,13 +559,11 @@ impl Fighter {
         }
         // 闘魂必殺を出している最中は、ダメージを受けても技が止まらない
         if matches!(self.state, AnimState::Attack(own) if own.is_tokon()) {
-            self.stamina = (self.stamina - data.damage).max(0.0);
-            self.damage_taken = Some(data.damage);
+            self.apply_damage(data.damage);
             return true;
         }
 
-        self.stamina = (self.stamina - data.damage).max(0.0);
-        self.damage_taken = Some(data.damage);
+        self.apply_damage(data.damage);
         self.add_spirit(data.damage * 0.5);
         self.state = AnimState::Hit;
         self.current_frame = 0;
@@ -590,7 +613,10 @@ impl Fighter {
 
     fn update(&mut self, dt: f32, textures: &FighterTextures, input: Input, opponent_x: f32) {
         self.attack_started = false;
-        self.stamina = (self.stamina + STAMINA_RECOVERY * dt).min(STAMINA_MAX);
+        self.exhausted_timer -= dt;
+        if self.exhausted_timer <= 0.0 {
+            self.stamina = (self.stamina + STAMINA_RECOVERY * dt).min(STAMINA_MAX);
+        }
         if self.stamina <= PINCH_STAMINA {
             self.add_spirit(PINCH_SPIRIT * dt);
         }
@@ -808,6 +834,7 @@ async fn main() {
     let mut selected = 0; // メニューの選択位置
     let mut training = false;
     let mut popups: Vec<DamagePopup> = Vec::new();
+    let mut wins = [0u32; 2]; // [1P, 2P] の勝利数
     let mut keyboard1 = Keyboard::default();
     let mut keyboard2 = Keyboard::default();
 
@@ -829,6 +856,7 @@ async fn main() {
                     (player1, player2) = new_fighters();
                     ai = Ai::new();
                     popups.clear();
+                    wins = [0, 0];
                     // トレーニングはカウントダウンなし
                     game_state = if training {
                         GameState::Playing
@@ -846,6 +874,26 @@ async fn main() {
                 };
             }
             GameState::Playing => {}
+            GameState::Ko(elapsed) => {
+                let next = elapsed + dt;
+                // 暗くなり終わった瞬間に勝利数を増やす
+                let count_at = KO_ZOOM_SECONDS + KO_DARK_SECONDS;
+                if elapsed < count_at && next >= count_at {
+                    // 相打ちはどちらにも加算しない
+                    if player1.knocked_out != player2.knocked_out {
+                        let winner = if player1.knocked_out { 1 } else { 0 };
+                        wins[winner] += 1;
+                    }
+                }
+                if next >= count_at + KO_SCORE_SECONDS {
+                    (player1, player2) = new_fighters();
+                    ai = Ai::new();
+                    popups.clear();
+                    game_state = GameState::Countdown(COUNTDOWN_SECONDS);
+                } else {
+                    game_state = GameState::Ko(next);
+                }
+            }
         }
         // Escでメニューに戻る
         if is_key_pressed(KeyCode::Escape) {
@@ -867,11 +915,17 @@ async fn main() {
         } else {
             keyboard2.read(dt, false, player2.facing_left)
         };
-        player1.update(dt, &textures, input1, player2.x);
-        player2.update(dt, &textures, input2, player1.x);
+        if let GameState::Ko(_) = game_state {
+            // KO中は落下だけ進める
+            player1.apply_physics(dt);
+            player2.apply_physics(dt);
+        } else {
+            player1.update(dt, &textures, input1, player2.x);
+            player2.update(dt, &textures, input2, player1.x);
+        }
 
         for fighter in [&player1, &player2] {
-            if fighter.attack_started {
+            if playing && fighter.attack_started {
                 let index = rand::gen_range(0, punch_sounds.len());
                 play_sound_once(&punch_sounds[index]);
             }
@@ -899,6 +953,22 @@ async fn main() {
                 }
             }
         }
+        // 勝敗の判定（トレーニングでは負けない）
+        if training {
+            player1.knocked_out = false;
+            player2.knocked_out = false;
+        } else if playing && (player1.knocked_out || player2.knocked_out) {
+            game_state = GameState::Ko(0.0);
+            for fighter in [&mut player1, &mut player2] {
+                fighter.state = if fighter.knocked_out {
+                    AnimState::Hit
+                } else {
+                    AnimState::Idle
+                };
+                fighter.current_frame = 0;
+            }
+        }
+
         // ダメージの数字を追加し、上に動かして時間で消す
         for fighter in [&mut player1, &mut player2] {
             if let Some(amount) = fighter.damage_taken.take() {
@@ -918,6 +988,23 @@ async fn main() {
 
         // 4. 描画
         clear_background(BLACK);
+        // KO中は負けた側へ0.5秒かけてズームする（背景とキャラだけ）
+        if let GameState::Ko(elapsed) = game_state {
+            let loser = if player1.knocked_out { &player1 } else { &player2 };
+            let t = (elapsed / 0.5).min(1.0);
+            let zoom = 1.0 + (KO_ZOOM - 1.0) * t;
+            let screen = vec2(screen_width(), screen_height());
+            let center = screen / 2.0;
+            let focus = vec2(loser.x + loser.width / 2.0, loser.y + loser.height / 2.0);
+            // 画面の外が映らないように中心を制限する
+            let half = center / zoom;
+            let target = center.lerp(focus, t).clamp(half, screen - half);
+            set_camera(&Camera2D {
+                target,
+                zoom: vec2(2.0 * zoom / screen.x, 2.0 * zoom / screen.y),
+                ..Default::default()
+            });
+        }
         draw_texture_ex(
             &bg_texture,
             0.0,
@@ -950,8 +1037,10 @@ async fn main() {
         player1.draw(&textures);
         player2.draw(&textures);
 
+        set_default_camera();
+
         // 開始前は画面を薄暗くする
-        if !playing {
+        if matches!(game_state, GameState::Countdown(_)) {
             draw_rectangle(
                 0.0,
                 0.0,
@@ -963,11 +1052,11 @@ async fn main() {
         // 操作ガイド表示
         draw_text("1P: Arrows Move/Jump | G Punch | K Kick | Fwd+K / Back+K / Back+G Throw", 15.0, 25.0, 18.0, WHITE);
         let guide2 = if training {
-            "TRAINING | Fwd x2 Dash | Back x2 Dodge | R-Shift Guard | Esc: Menu"
+            "TRAINING | Fwd x2 Dash | Down Dodge | R-Shift Guard | Esc: Menu"
         } else if vs_cpu {
-            "Fwd x2 Dash | Back x2 Dodge | R-Shift Guard | 2P: CPU (F1)"
+            "Fwd x2 Dash | Down Dodge | R-Shift Guard | 2P: CPU (F1)"
         } else {
-            "2P: A/D/W Move | F Punch | R Kick | L-Shift Guard (F1: CPU)"
+            "2P: A/D/W Move | F Punch | R Kick | S Dodge | L-Shift Guard (F1: CPU)"
         };
         draw_text(guide2, 15.0, 48.0, 18.0, LIGHTGRAY);
 
@@ -989,6 +1078,25 @@ async fn main() {
             draw_text(&text, popup.x - 14.0, popup.y, 40.0, YELLOW);
         }
 
+        // KOの暗転
+        let mut score_scale = 1.0;
+        if let GameState::Ko(elapsed) = game_state {
+            if elapsed >= KO_ZOOM_SECONDS {
+                draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.0, 0.0, 0.0, 0.75));
+            }
+            let since_count = elapsed - KO_ZOOM_SECONDS - KO_DARK_SECONDS;
+            if since_count >= 0.0 {
+                // 増えた瞬間は大きく表示して、少しずつ戻す
+                score_scale = 2.0 + (1.0 - since_count / 0.4).max(0.0);
+            }
+        }
+
+        // 勝利数（暗転より手前に表示）
+        if !training {
+            let score = format!("{} - {}", wins[0], wins[1]);
+            draw_text_center(&score, 95.0 + 25.0 * (score_scale - 1.0), (48.0 * score_scale) as u16, WHITE);
+        }
+
         // 開始前のメッセージ
         let center_y = screen_height() * 0.45;
         match game_state {
@@ -996,7 +1104,7 @@ async fn main() {
             GameState::Countdown(remaining) => {
                 draw_text_center(&format!("{}", remaining.ceil()), center_y, 120, YELLOW);
             }
-            GameState::Playing => {}
+            GameState::Playing | GameState::Ko(_) => {}
         }
         next_frame().await
     }
