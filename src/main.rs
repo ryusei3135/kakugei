@@ -30,6 +30,10 @@ struct MoveData {
 const RUSH_SPEED: f32 = 3000.0;
 const RUSH_STOP: f32 = 70.0; // 相手との間隔がここまで来たら止まる
 
+// 基礎ダメージ（G と K）。各技のダメージは「基礎ダメージ × 技の倍率」
+const BASE_G: f32 = 8.0;
+const BASE_K: f32 = 12.0;
+
 impl Move {
     // 闘魂必殺は回避以外では防げない
     fn is_tokon(self) -> bool {
@@ -38,13 +42,13 @@ impl Move {
 
     fn data(self) -> MoveData {
         let (frame_time, reach, damage, spirit, lunge, throw) = match self {
-            Move::Punch => (0.07, 65.0, 8.0, 6.0, 0.0, false),
-            Move::Kick => (0.09, 75.0, 12.0, 8.0, 0.0, false),
-            Move::Osoto => (0.11, 40.0, 18.0, 12.0, 120.0, true),
-            Move::Ogoshi => (0.11, 40.0, 18.0, 12.0, 60.0, true),
-            Move::Seoi => (0.13, 40.0, 22.0, 14.0, 0.0, true),
-            Move::TokonOsoto => (0.14, 60.0, 35.0, 0.0, 450.0, true),
-            Move::TokonOgoshi => (0.14, 60.0, 40.0, 0.0, 350.0, true),
+            Move::Punch => (0.07, 65.0, BASE_G, 6.0, 0.0, false),
+            Move::Kick => (0.09, 75.0, BASE_K, 8.0, 0.0, false),
+            Move::Osoto => (0.11, 40.0, BASE_K * 1.5, 12.0, 120.0, true),
+            Move::Ogoshi => (0.11, 40.0, BASE_K * 1.5, 12.0, 60.0, true),
+            Move::Seoi => (0.13, 40.0, BASE_G * 2.75, 14.0, 0.0, true),
+            Move::TokonOsoto => (0.14, 60.0, BASE_K * 3.0, 0.0, 450.0, true),
+            Move::TokonOgoshi => (0.14, 60.0, BASE_K * 3.5, 0.0, 350.0, true),
         };
         MoveData { frame_time, reach, damage, spirit, lunge, throw }
     }
@@ -315,12 +319,34 @@ fn draw_gauge(frame: &Texture2D, x: f32, y: f32, width: f32, ratio: f32, from_ri
 // 試合の進行状態
 #[derive(Clone, Copy, PartialEq)]
 enum GameState {
-    Waiting,        // Enter待ち
+    Title,          // メニュー画面
     Countdown(f32), // 開始までの残り秒数
     Playing,        // 対戦中
 }
 
 const COUNTDOWN_SECONDS: f32 = 3.0;
+
+// 浮かび上がるダメージの数字
+struct DamagePopup {
+    x: f32,
+    y: f32,
+    amount: f32,
+    timer: f32, // 残りの表示時間
+}
+
+const POPUP_SECONDS: f32 = 0.8;
+const MENU: [&str; 2] = ["START", "TRAINING MODE"];
+
+// 1P と 2P を初期位置で作る
+fn new_fighters() -> (Fighter, Fighter) {
+    let y = screen_height() * 0.75 - 128.0;
+    (
+        // 左：自分（1P、右向き、通常色）
+        Fighter::new(150.0, y, false, WHITE),
+        // 右：敵（2P、左向き、少し赤みがかった色で区別）
+        Fighter::new(500.0, y, true, Color::new(1.0, 0.75, 0.75, 1.0)),
+    )
+}
 
 // 画面の横中央に文字を描画する
 fn draw_text_center(text: &str, y: f32, font_size: u16, color: Color) {
@@ -411,6 +437,7 @@ struct Fighter {
     dodge_cooldown: f32,
     stamina: f32,
     attack_started: bool, // このフレームで攻撃を出したか（効果音用）
+    damage_taken: Option<f32>, // 受けたダメージ（数字表示用）
 }
 
 impl Fighter {
@@ -437,6 +464,7 @@ impl Fighter {
             dodge_cooldown: 0.0,
             stamina: STAMINA_MAX,
             attack_started: false,
+            damage_taken: None,
         }
     }
 
@@ -507,10 +535,12 @@ impl Fighter {
         // 闘魂必殺を出している最中は、ダメージを受けても技が止まらない
         if matches!(self.state, AnimState::Attack(own) if own.is_tokon()) {
             self.stamina = (self.stamina - data.damage).max(0.0);
+            self.damage_taken = Some(data.damage);
             return true;
         }
 
         self.stamina = (self.stamina - data.damage).max(0.0);
+        self.damage_taken = Some(data.damage);
         self.add_spirit(data.damage * 0.5);
         self.state = AnimState::Hit;
         self.current_frame = 0;
@@ -768,17 +798,16 @@ async fn main() {
         load_mp3("assets/punch_mp3_2.mp3").await,
     ];
 
-    let initial_y = screen_height() * 0.75 - 128.0;
-    // 左：自分（1P、右向き、通常色）
-    let mut player1 = Fighter::new(150.0, initial_y, false, WHITE);
-    // 右：敵（2P、左向き、少し赤みがかった色で区別）
-    let mut player2 = Fighter::new(500.0, initial_y, true, Color::new(1.0, 0.75, 0.75, 1.0));
+    let (mut player1, mut player2) = new_fighters();
     // 乱数の初期化（毎回違う動きにする）
     rand::srand(macroquad::miniquad::date::now() as u64);
     let mut ai = Ai::new();
     let mut vs_cpu = true; // F1で 対CPU / 2人対戦 を切り替え
 
-    let mut game_state = GameState::Waiting;
+    let mut game_state = GameState::Title;
+    let mut selected = 0; // メニューの選択位置
+    let mut training = false;
+    let mut popups: Vec<DamagePopup> = Vec::new();
     let mut keyboard1 = Keyboard::default();
     let mut keyboard2 = Keyboard::default();
 
@@ -791,9 +820,21 @@ async fn main() {
         // 1. それぞれの更新
         // Enterでカウントダウン開始
         match game_state {
-            GameState::Waiting => {
+            GameState::Title => {
+                if is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::Down) {
+                    selected = 1 - selected;
+                }
                 if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
-                    game_state = GameState::Countdown(COUNTDOWN_SECONDS);
+                    training = selected == 1;
+                    (player1, player2) = new_fighters();
+                    ai = Ai::new();
+                    popups.clear();
+                    // トレーニングはカウントダウンなし
+                    game_state = if training {
+                        GameState::Playing
+                    } else {
+                        GameState::Countdown(COUNTDOWN_SECONDS)
+                    };
                 }
             }
             GameState::Countdown(remaining) => {
@@ -806,6 +847,10 @@ async fn main() {
             }
             GameState::Playing => {}
         }
+        // Escでメニューに戻る
+        if is_key_pressed(KeyCode::Escape) {
+            game_state = GameState::Title;
+        }
 
         // 対戦中以外はキー入力もCPUも受け付けない（空の入力を渡す）
         let playing = game_state == GameState::Playing;
@@ -814,7 +859,8 @@ async fn main() {
         } else {
             Input::default()
         };
-        let input2 = if !playing {
+        // トレーニング中の敵は動かない
+        let input2 = if !playing || training {
             Input::default()
         } else if vs_cpu {
             ai.think(dt, &player2, &player1)
@@ -853,6 +899,23 @@ async fn main() {
                 }
             }
         }
+        // ダメージの数字を追加し、上に動かして時間で消す
+        for fighter in [&mut player1, &mut player2] {
+            if let Some(amount) = fighter.damage_taken.take() {
+                popups.push(DamagePopup {
+                    x: fighter.x + fighter.width / 2.0,
+                    y: fighter.y,
+                    amount,
+                    timer: POPUP_SECONDS,
+                });
+            }
+        }
+        for popup in &mut popups {
+            popup.timer -= dt;
+            popup.y -= 60.0 * dt;
+        }
+        popups.retain(|popup| popup.timer > 0.0);
+
         // 4. 描画
         clear_background(BLACK);
         draw_texture_ex(
@@ -865,6 +928,25 @@ async fn main() {
                 ..Default::default()
             },
         );
+        if game_state == GameState::Title {
+            for (i, label) in MENU.iter().enumerate() {
+                let (text, color) = if i == selected {
+                    (format!("> {} <", label), YELLOW)
+                } else {
+                    (label.to_string(), WHITE)
+                };
+                let y = screen_height() * 0.42 + i as f32 * 70.0;
+                // 背景の上でも読めるように影を付ける
+                let size = measure_text(&text, None, 56, 1.0);
+                let x = (screen_width() - size.width) / 2.0;
+                draw_text(&text, x + 3.0, y + 3.0, 56.0, BLACK);
+                draw_text(&text, x, y, 56.0, color);
+            }
+            draw_text_center("Up/Down: Select  Enter: OK", screen_height() - 30.0, 24, WHITE);
+            next_frame().await;
+            continue;
+        }
+
         player1.draw(&textures);
         player2.draw(&textures);
 
@@ -880,7 +962,9 @@ async fn main() {
         }
         // 操作ガイド表示
         draw_text("1P: Arrows Move/Jump | G Punch | K Kick | Fwd+K / Back+K / Back+G Throw", 15.0, 25.0, 18.0, WHITE);
-        let guide2 = if vs_cpu {
+        let guide2 = if training {
+            "TRAINING | Fwd x2 Dash | Back x2 Dodge | R-Shift Guard | Esc: Menu"
+        } else if vs_cpu {
             "Fwd x2 Dash | Back x2 Dodge | R-Shift Guard | 2P: CPU (F1)"
         } else {
             "2P: A/D/W Move | F Punch | R Kick | L-Shift Guard (F1: CPU)"
@@ -899,12 +983,16 @@ async fn main() {
                 draw_text("TOKON!", place(100.0), 160.0, 30.0, RED);
             }
         }
+        for popup in &popups {
+            let text = format!("{}", popup.amount);
+            draw_text(&text, popup.x - 12.0, popup.y + 2.0, 40.0, BLACK);
+            draw_text(&text, popup.x - 14.0, popup.y, 40.0, YELLOW);
+        }
+
         // 開始前のメッセージ
         let center_y = screen_height() * 0.45;
         match game_state {
-            GameState::Waiting => {
-                draw_text_center("PRESS ENTER TO START", center_y, 48, WHITE);
-            }
+            GameState::Title => {}
             GameState::Countdown(remaining) => {
                 draw_text_center(&format!("{}", remaining.ceil()), center_y, 120, YELLOW);
             }

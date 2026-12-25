@@ -13,13 +13,14 @@
 | `Keyboard` | キー入力と 2 回押しの判定 |
 | `Ai` / `AiAction` | CPU の思考 |
 | `Fighter` | 移動、技、当たり判定、被弾、描画 |
-| `GameState` | `Waiting` → `Countdown` → `Playing` |
+| `GameState` | `Title` → `Countdown` → `Playing`（トレーニングは `Countdown` なし） |
+| `DamagePopup` | 受けたダメージの数字（0.8 秒表示） |
 | `draw_gauge` | ゲージの描画 |
 | `mp3_to_wav` / `load_mp3` | mp3 を WAV に変換して読み込む |
 
 ## 1 フレームの流れ
 
-1. F1 と `GameState` を処理する。
+1. F1、Esc、`GameState` を処理する。トレーニング中は 2P の入力を常に空にする。
 2. 1P・2P の `Input` を作る。対戦前は空の入力にする。
 3. 両者を `update` する。
 4. 技を出した側がいれば効果音を鳴らす。
@@ -49,8 +50,8 @@
 | Kick | 0.09 | 0.36 | 0.18 | 75 | 0 | 12 | 8 |
 | Osoto | 0.11 | 0.44 | 0.22 | 40 | 120 | 18 | 12 |
 | Ogoshi | 0.11 | 0.44 | 0.22 | 40 | 60 | 18 | 12 |
-| Seoi | 0.13 | 0.52 | 0.26 | 40 | 0 | 22 | 14 |
-| TokonOsoto | 0.14 | 0.56 | 0.28 | 60 | 追尾 | 35 | 0 |
+| Seoi | 0.13 | 0.52 | 0.26 | 42 | 0 | 22 | 14 |
+| TokonOsoto | 0.14 | 0.56 | 0.28 | 60 | 追尾 | 36 | 0 |
 | TokonOgoshi | 0.14 | 0.56 | 0.28 | 60 | 追尾 | 40 | 0 |
 
 - 判定は 3 コマ目に出ます。`Punch` だけは 2～3 コマ目です。
@@ -104,7 +105,7 @@ macroquad は mp3 を再生できないため、起動時に symphonia で 16bit
 
 ## 調整用の定数
 
-`STAMINA_MAX`、`STAMINA_RECOVERY`、`SPIRIT_MAX`、`PINCH_STAMINA`、`PINCH_SPIRIT`、`RUSH_SPEED`、`RUSH_STOP`、`COUNTDOWN_SECONDS`、`Keyboard::DOUBLE_TAP`、`Ai` の定数、`Move::data()`
+`BASE_G`、`BASE_K`、`POPUP_SECONDS`、`STAMINA_MAX`、`STAMINA_RECOVERY`、`SPIRIT_MAX`、`PINCH_STAMINA`、`PINCH_SPIRIT`、`RUSH_SPEED`、`RUSH_STOP`、`COUNTDOWN_SECONDS`、`Keyboard::DOUBLE_TAP`、`Ai` の定数、`Move::data()`
 
 ## 技を追加する手順
 
