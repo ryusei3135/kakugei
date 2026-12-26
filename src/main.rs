@@ -44,7 +44,7 @@ impl Move {
         let (frame_time, reach, damage, spirit, lunge, throw) = match self {
             Move::Punch => (0.07, 65.0, BASE_G, 6.0, 0.0, false),
             Move::Kick => (0.09, 75.0, BASE_K, 8.0, 0.0, false),
-            Move::Osoto => (0.11, 40.0, BASE_K * 1.5, 12.0, 120.0, true),
+            Move::Osoto => (0.11, 75.0, BASE_K * 1.5, 12.0, 120.0, true),
             Move::Ogoshi => (0.11, 40.0, BASE_K * 1.5, 12.0, 60.0, true),
             Move::Seoi => (0.13, 40.0, BASE_G * 2.75, 14.0, 0.0, true),
             Move::TokonOsoto => (0.14, 60.0, BASE_K * 3.0, 0.0, 450.0, true),
@@ -511,10 +511,12 @@ impl Fighter {
         } else {
             self.x + self.width - 40.0
         };
-        let (top, height) = if mv.is_tokon() {
-            (self.y - 150.0, self.height + 150.0)
-        } else {
-            (self.y + 20.0, self.height - 40.0)
+        // (上端, 高さ)。パンチは (20, 88) でリーチ 65
+        let (top, height) = match mv {
+            Move::TokonOsoto | Move::TokonOgoshi => (self.y - 150.0, self.height + 150.0),
+            Move::Kick => (self.y + 80.0, 45.0),        // 足元
+            Move::Osoto => (self.y - 10.0, 125.0),      // 上に大きい
+            _ => (self.y + 20.0, self.height - 40.0),
         };
         Some((mv, Rect::new(hit_x, top, reach, height)))
     }
@@ -833,13 +835,17 @@ async fn main() {
     let mut game_state = GameState::Title;
     let mut selected = 0; // メニューの選択位置
     let mut training = false;
+    let mut paused = false;
+    let mut pause_selected = 0; // 0: ホーム画面, 1: やり直し
+    let pause_title = load_image("pause_title").await;
+    let pause_labels = [load_image("pause_home").await, load_image("pause_retry").await];
     let mut popups: Vec<DamagePopup> = Vec::new();
     let mut wins = [0u32; 2]; // [1P, 2P] の勝利数
     let mut keyboard1 = Keyboard::default();
     let mut keyboard2 = Keyboard::default();
 
     loop {
-        let dt = get_frame_time();
+        let dt = if paused { 0.0 } else { get_frame_time() };
         if is_key_pressed(KeyCode::F1) {
             vs_cpu = !vs_cpu;
             ai = Ai::new();
@@ -895,13 +901,50 @@ async fn main() {
                 }
             }
         }
-        // Escでメニューに戻る
-        if is_key_pressed(KeyCode::Escape) {
-            game_state = GameState::Title;
+        // Escで一時停止（もう一度押すと再開）
+        if is_key_pressed(KeyCode::Escape) && game_state != GameState::Title {
+            paused = !paused;
+            pause_selected = 0;
+        }
+
+        // ボタンは画面中央に縦に並べる
+        let buttons = [0.0, 1.0].map(|i| {
+            Rect::new(screen_width() / 2.0 - 140.0, screen_height() * 0.42 + i * 90.0, 280.0, 66.0)
+        });
+        if paused {
+            if is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::Down) {
+                pause_selected = 1 - pause_selected;
+            }
+            let mouse: Vec2 = mouse_position().into();
+            let hovered = buttons.iter().position(|button| button.contains(mouse));
+            if let Some(i) = hovered {
+                if mouse_delta_position() != Vec2::ZERO {
+                    pause_selected = i;
+                }
+            }
+            let clicked = hovered.filter(|_| is_mouse_button_pressed(MouseButton::Left));
+            let entered = is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter);
+            if let Some(choice) = clicked.or(entered.then_some(pause_selected)) {
+                paused = false;
+                if choice == 0 {
+                    game_state = GameState::Title;
+                } else {
+                    // やり直し：勝利数も含めて最初から
+                    (player1, player2) = new_fighters();
+                    ai = Ai::new();
+                    popups.clear();
+                    wins = [0, 0];
+                    game_state = if training {
+                        GameState::Playing
+                    } else {
+                        GameState::Countdown(COUNTDOWN_SECONDS)
+                    };
+                }
+            }
         }
 
         // 対戦中以外はキー入力もCPUも受け付けない（空の入力を渡す）
-        let playing = game_state == GameState::Playing;
+        let playing = game_state == GameState::Playing && !paused;
         let input1 = if playing {
             keyboard1.read(dt, true, player1.facing_left)
         } else {
@@ -915,7 +958,9 @@ async fn main() {
         } else {
             keyboard2.read(dt, false, player2.facing_left)
         };
-        if let GameState::Ko(_) = game_state {
+        if paused {
+            // 一時停止中は何も動かさない
+        } else if let GameState::Ko(_) = game_state {
             // KO中は落下だけ進める
             player1.apply_physics(dt);
             player2.apply_physics(dt);
@@ -1052,7 +1097,7 @@ async fn main() {
         // 操作ガイド表示
         draw_text("1P: Arrows Move/Jump | G Punch | K Kick | Fwd+K / Back+K / Back+G Throw", 15.0, 25.0, 18.0, WHITE);
         let guide2 = if training {
-            "TRAINING | Fwd x2 Dash | Down Dodge | R-Shift Guard | Esc: Menu"
+            "TRAINING | Fwd x2 Dash | Down Dodge | R-Shift Guard | Esc: Pause"
         } else if vs_cpu {
             "Fwd x2 Dash | Down Dodge | R-Shift Guard | 2P: CPU (F1)"
         } else {
@@ -1105,6 +1150,23 @@ async fn main() {
                 draw_text_center(&format!("{}", remaining.ceil()), center_y, 120, YELLOW);
             }
             GameState::Playing | GameState::Ko(_) => {}
+        }
+        // 一時停止画面
+        if paused {
+            draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.0, 0.0, 0.0, 0.5));
+            let center_x = screen_width() / 2.0;
+            draw_texture(&pause_title, center_x - pause_title.width() / 2.0, screen_height() * 0.22, WHITE);
+            for (i, (button, label)) in buttons.iter().zip(&pause_labels).enumerate() {
+                let color = if i == pause_selected { ORANGE } else { DARKGRAY };
+                draw_rectangle(button.x, button.y, button.w, button.h, color);
+                draw_rectangle_lines(button.x, button.y, button.w, button.h, 4.0, WHITE);
+                draw_texture(
+                    label,
+                    center_x - label.width() / 2.0,
+                    button.y + (button.h - label.height()) / 2.0,
+                    WHITE,
+                );
+            }
         }
         next_frame().await
     }
