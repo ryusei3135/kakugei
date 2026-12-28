@@ -1,4 +1,4 @@
-use macroquad::audio::{load_sound_from_bytes, play_sound_once, Sound};
+use macroquad::audio::{load_sound_from_bytes, play_sound, PlaySoundParams, Sound};
 use macroquad::prelude::*;
 use macroquad::rand;
 use symphonia::core::audio::SampleBuffer;
@@ -137,7 +137,7 @@ struct Keyboard {
 impl Keyboard {
     const DOUBLE_TAP: f32 = 0.25;
 
-    // 1P = ←→↑ / G / K / RightShift、2P = A D W / F / R / LeftShift
+    // 1P = ←→↑ / G / K / ↓、2P = A D W / F / R / S
     fn read(&mut self, dt: f32, is_player1: bool, facing_left: bool) -> Input {
         let [left, right, jump, dodge, punch, kick] = if is_player1 {
             [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down, KeyCode::G, KeyCode::K]
@@ -844,55 +844,105 @@ impl Fighter {
     }
 }
 
+
+const WIN_POINTS: u32 = 5; // 先にこの点数を取った側の勝ち
+const SE_VOLUME: f32 = 0.25; // 蹴り・パンチの音量（0.0～1.0）
+const PAUSE_MENU: [&str; 4] = ["ゲームに戻る", "技表", "やり直し", "ホーム画面"];
+
+// 日本語フォントで、x を中心に文字を描く
+fn draw_jp(font: &Font, text: &str, x: f32, y: f32, size: u16, color: Color) {
+    let width = measure_text(text, Some(font), size, 1.0).width;
+    let params = TextParams { font: Some(font), font_size: size, color, ..Default::default() };
+    draw_text_ex(text, x - width / 2.0, y, params);
+}
+
+// 技表。ダメージは Move::data() から取るので、性能を変えると表にも反映される
+fn draw_move_list(font: &Font) {
+    draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.0, 0.0, 0.0, 0.9));
+    let cx = screen_width() / 2.0;
+    let columns = [cx - 280.0, cx - 80.0, cx + 100.0, cx + 280.0];
+    draw_jp(font, "技表", cx, 60.0, 40, ORANGE);
+
+    let rows = [
+        ("殴り", "G", "F", Some(Move::Punch)),
+        ("蹴り", "K", "R", Some(Move::Kick)),
+        ("大外", "→+K", "→+R", Some(Move::Osoto)),
+        ("大腰", "←+K", "←+R", Some(Move::Ogoshi)),
+        ("背負投", "←+G", "←+F", Some(Move::Seoi)),
+        ("闘魂大外", "→→ →+K", "→→ →+R", Some(Move::TokonOsoto)),
+        ("闘魂大腰", "→→ ←+K", "→→ ←+R", Some(Move::TokonOgoshi)),
+        ("突進", "→→", "→→", None),
+        ("回避", "↓", "S", None),
+        ("ガード", "←", "←", None),
+        ("ジャンプ", "↑", "W", None),
+    ];
+    for (x, head) in columns.iter().zip(["技", "1P", "2P", "ダメージ"]) {
+        draw_jp(font, head, *x, 110.0, 24, SKYBLUE);
+    }
+    for (i, (name, p1, p2, mv)) in rows.iter().enumerate() {
+        let y = 148.0 + i as f32 * 33.0;
+        let damage = mv.map_or("-".to_string(), |m| format!("{}", m.data().damage));
+        for (x, text) in columns.iter().zip([*name, *p1, *p2, damage.as_str()]) {
+            draw_jp(font, text, *x, y, 24, WHITE);
+        }
+    }
+    let notes = [
+        "→は前、←は後ろ（2PはA/Dキー）。ガードは相手の攻撃中",
+        "闘魂必殺は精神力が満タンのとき。F1: CPU / 2人対戦",
+        "Esc / Enter: もどる",
+    ];
+    for (i, note) in notes.iter().enumerate() {
+        draw_jp(font, note, cx, screen_height() - 75.0 + i as f32 * 28.0, 20, LIGHTGRAY);
+    }
+}
+
 #[macroquad::main("2P Fighting Game")]
 async fn main() {
     let bg_texture = load_texture("assets/bg.png").await.unwrap();
     let textures = FighterTextures::load().await;
     let gauge_texture = load_texture("assets/gauge.png").await.unwrap();
-
+    let pause_title = load_image("pause_title").await;
+    let font = load_ttf_font("assets/jp_font.otf").await.unwrap();
     let punch_sounds = [
         load_mp3("assets/punch_mp3_1.mp3").await,
         load_mp3("assets/punch_mp3_2.mp3").await,
     ];
 
     let (mut player1, mut player2) = new_fighters();
-    // 乱数の初期化（毎回違う動きにする）
     rand::srand(macroquad::miniquad::date::now() as u64);
     let mut ai = Ai::new();
-    let mut vs_cpu = true; // F1で 対CPU / 2人対戦 を切り替え
-
+    let mut vs_cpu = true; // F1で切り替え
     let mut game_state = GameState::Title;
-    let mut selected = 0; // メニューの選択位置
+    let mut selected = 0;
     let mut training = false;
     let mut paused = false;
-    let mut pause_selected = 0; // 0: ホーム画面, 1: やり直し
-    let pause_title = load_image("pause_title").await;
-    let pause_labels = [load_image("pause_home").await, load_image("pause_retry").await];
+    let mut pause_selected = 0;
+    let mut show_moves = false;
     let mut popups: Vec<DamagePopup> = Vec::new();
-    let mut wins = [0u32; 2]; // [1P, 2P] の勝利数
+    let mut wins = [0u32; 2];
     let mut keyboard1 = Keyboard::default();
     let mut keyboard2 = Keyboard::default();
 
     loop {
         let dt = if paused { 0.0 } else { get_frame_time() };
+        let entered = is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter);
         if is_key_pressed(KeyCode::F1) {
             vs_cpu = !vs_cpu;
             ai = Ai::new();
         }
-        // 1. それぞれの更新
-        // Enterでカウントダウン開始
+
+        // 1. 進行状態の更新
         match game_state {
             GameState::Title => {
                 if is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::Down) {
                     selected = 1 - selected;
                 }
-                if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter) {
+                if entered {
                     training = selected == 1;
                     (player1, player2) = new_fighters();
                     ai = Ai::new();
                     popups.clear();
                     wins = [0, 0];
-                    // トレーニングはカウントダウンなし
                     game_state = if training {
                         GameState::Playing
                     } else {
@@ -911,16 +961,14 @@ async fn main() {
             GameState::Playing => {}
             GameState::Ko(elapsed) => {
                 let next = elapsed + dt;
-                // 暗くなり終わった瞬間に勝利数を増やす
                 let count_at = KO_ZOOM_SECONDS + KO_DARK_SECONDS;
-                if elapsed < count_at && next >= count_at {
-                    // 相打ちはどちらにも加算しない
-                    if player1.knocked_out != player2.knocked_out {
-                        let winner = if player1.knocked_out { 1 } else { 0 };
-                        wins[winner] += 1;
-                    }
+                if elapsed < count_at && next >= count_at && player1.knocked_out != player2.knocked_out {
+                    wins[if player1.knocked_out { 1 } else { 0 }] += 1;
                 }
-                if next >= count_at + KO_SCORE_SECONDS {
+                let match_over = wins.iter().any(|&w| w >= WIN_POINTS);
+                if match_over && next >= count_at && entered {
+                    game_state = GameState::Title;
+                } else if !match_over && next >= count_at + KO_SCORE_SECONDS {
                     (player1, player2) = new_fighters();
                     ai = Ai::new();
                     popups.clear();
@@ -930,19 +978,26 @@ async fn main() {
                 }
             }
         }
-        // Escで一時停止（もう一度押すと再開）
-        if is_key_pressed(KeyCode::Escape) && game_state != GameState::Title {
+
+        // 2. 一時停止メニュー
+        let buttons = [0.0, 1.0, 2.0, 3.0].map(|i| {
+            Rect::new(screen_width() / 2.0 - 140.0, screen_height() * 0.38 + i * 70.0, 280.0, 56.0)
+        });
+        let match_over = wins.iter().any(|&w| w >= WIN_POINTS);
+        let escape = is_key_pressed(KeyCode::Escape);
+        if show_moves {
+            if escape || entered || is_mouse_button_pressed(MouseButton::Left) {
+                show_moves = false;
+            }
+        } else if escape && game_state != GameState::Title && !match_over {
             paused = !paused;
             pause_selected = 0;
-        }
-
-        // ボタンは画面中央に縦に並べる
-        let buttons = [0.0, 1.0].map(|i| {
-            Rect::new(screen_width() / 2.0 - 140.0, screen_height() * 0.42 + i * 90.0, 280.0, 66.0)
-        });
-        if paused {
-            if is_key_pressed(KeyCode::Up) || is_key_pressed(KeyCode::Down) {
-                pause_selected = 1 - pause_selected;
+        } else if paused {
+            if is_key_pressed(KeyCode::Up) {
+                pause_selected = (pause_selected + PAUSE_MENU.len() - 1) % PAUSE_MENU.len();
+            }
+            if is_key_pressed(KeyCode::Down) {
+                pause_selected = (pause_selected + 1) % PAUSE_MENU.len();
             }
             let mouse: Vec2 = mouse_position().into();
             let hovered = buttons.iter().position(|button| button.contains(mouse));
@@ -952,13 +1007,11 @@ async fn main() {
                 }
             }
             let clicked = hovered.filter(|_| is_mouse_button_pressed(MouseButton::Left));
-            let entered = is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter);
-            if let Some(choice) = clicked.or(entered.then_some(pause_selected)) {
-                paused = false;
-                if choice == 0 {
-                    game_state = GameState::Title;
-                } else {
-                    // やり直し：勝利数も含めて最初から
+            match clicked.or(entered.then_some(pause_selected)) {
+                Some(0) => paused = false,
+                Some(1) => show_moves = true,
+                Some(2) => {
+                    paused = false;
                     (player1, player2) = new_fighters();
                     ai = Ai::new();
                     popups.clear();
@@ -969,17 +1022,26 @@ async fn main() {
                         GameState::Countdown(COUNTDOWN_SECONDS)
                     };
                 }
+                Some(_) => {
+                    paused = false;
+                    game_state = GameState::Title;
+                }
+                None => {}
             }
         }
 
-        // 対戦中以外はキー入力もCPUも受け付けない（空の入力を渡す）
+        // 3. キャラの更新（対戦中以外は入力を受け付けない）
         let playing = game_state == GameState::Playing && !paused;
+        // 停止をまたいだ2回押しが突進にならないようにする
+        if !playing {
+            keyboard1 = Keyboard::default();
+            keyboard2 = Keyboard::default();
+        }
         let input1 = if playing {
             keyboard1.read(dt, true, player1.facing_left)
         } else {
             Input::default()
         };
-        // トレーニング中の敵は動かない
         let input2 = if !playing || training {
             Input::default()
         } else if vs_cpu {
@@ -988,32 +1050,33 @@ async fn main() {
             keyboard2.read(dt, false, player2.facing_left)
         };
         if paused {
-            // 一時停止中は何も動かさない
+            // 何も動かさない
         } else if let GameState::Ko(_) = game_state {
-            // KO中は落下だけ進める
             player1.apply_physics(dt);
             player2.apply_physics(dt);
         } else {
-            player1.update(dt, &textures, input1, player2.x, player2.is_attacking());
-            player2.update(dt, &textures, input2, player1.x, player1.is_attacking());
+            // 攻撃中かどうかは更新前の値を使い、1Pと2Pの条件をそろえる
+            let (attack1, attack2) = (player1.is_attacking(), player2.is_attacking());
+            player1.update(dt, &textures, input1, player2.x, attack2);
+            player2.update(dt, &textures, input2, player1.x, attack1);
         }
 
         for fighter in [&player1, &player2] {
             if playing && fighter.attack_started {
                 let index = rand::gen_range(0, punch_sounds.len());
-                play_sound_once(&punch_sounds[index]);
+                let params = PlaySoundParams { looped: false, volume: SE_VOLUME };
+                play_sound(&punch_sounds[index], params);
             }
         }
 
-        // 2. 当たり判定チェック（先に両方調べて、1P・2Pのどちらも優先しない）
+        // 4. 当たり判定（対戦中だけ）
         let hit1 = player1.get_attack().filter(|(_, hitbox)| {
-            !player1.attack_has_hit && hitbox.overlaps(&player2.get_hurtbox())
+            playing && !player1.attack_has_hit && hitbox.overlaps(&player2.get_hurtbox())
         });
         let hit2 = player2.get_attack().filter(|(_, hitbox)| {
-            !player2.attack_has_hit && hitbox.overlaps(&player1.get_hurtbox())
+            playing && !player2.attack_has_hit && hitbox.overlaps(&player1.get_hurtbox())
         });
         match (hit1, hit2) {
-            // 通常技同士が同時に当たったら相殺
             (Some((mv1, _)), Some((mv2, _))) if !mv1.is_tokon() && !mv2.is_tokon() => {
                 player1.attack_has_hit = true;
                 player2.attack_has_hit = true;
@@ -1027,31 +1090,21 @@ async fn main() {
                 }
             }
         }
-        // 勝敗の判定（トレーニングでは負けない）
         if training {
             player1.knocked_out = false;
             player2.knocked_out = false;
         } else if playing && (player1.knocked_out || player2.knocked_out) {
             game_state = GameState::Ko(0.0);
             for fighter in [&mut player1, &mut player2] {
-                fighter.state = if fighter.knocked_out {
-                    AnimState::Hit
-                } else {
-                    AnimState::Idle
-                };
+                fighter.state = if fighter.knocked_out { AnimState::Hit } else { AnimState::Idle };
                 fighter.current_frame = 0;
             }
         }
 
-        // ダメージの数字を追加し、上に動かして時間で消す
         for fighter in [&mut player1, &mut player2] {
             if let Some(amount) = fighter.damage_taken.take() {
-                popups.push(DamagePopup {
-                    x: fighter.x + fighter.width / 2.0,
-                    y: fighter.y,
-                    amount,
-                    timer: POPUP_SECONDS,
-                });
+                let x = fighter.x + fighter.width / 2.0;
+                popups.push(DamagePopup { x, y: fighter.y, amount, timer: POPUP_SECONDS });
             }
         }
         for popup in &mut popups {
@@ -1060,9 +1113,8 @@ async fn main() {
         }
         popups.retain(|popup| popup.timer > 0.0);
 
-        // 4. 描画
+        // 5. 描画
         clear_background(BLACK);
-        // KO中は負けた側へ0.5秒かけてズームする（背景とキャラだけ）
         if let GameState::Ko(elapsed) = game_state {
             let loser = if player1.knocked_out { &player1 } else { &player2 };
             let t = (elapsed / 0.5).min(1.0);
@@ -1070,7 +1122,6 @@ async fn main() {
             let screen = vec2(screen_width(), screen_height());
             let center = screen / 2.0;
             let focus = vec2(loser.x + loser.width / 2.0, loser.y + loser.height / 2.0);
-            // 画面の外が映らないように中心を制限する
             let half = center / zoom;
             let target = center.lerp(focus, t).clamp(half, screen - half);
             set_camera(&Camera2D {
@@ -1079,17 +1130,10 @@ async fn main() {
                 ..Default::default()
             });
         }
-        draw_texture_ex(
-            &bg_texture,
-            0.0,
-            0.0,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(vec2(screen_width(), screen_height())),
-                ..Default::default()
-            },
-        );
+        let dest_size = Some(vec2(screen_width(), screen_height()));
+        draw_texture_ex(&bg_texture, 0.0, 0.0, WHITE, DrawTextureParams { dest_size, ..Default::default() });
         if game_state == GameState::Title {
+            set_default_camera();
             for (i, label) in MENU.iter().enumerate() {
                 let (text, color) = if i == selected {
                     (format!("> {} <", label), YELLOW)
@@ -1097,7 +1141,6 @@ async fn main() {
                     (label.to_string(), WHITE)
                 };
                 let y = screen_height() * 0.42 + i as f32 * 70.0;
-                // 背景の上でも読めるように影を付ける
                 let size = measure_text(&text, None, 56, 1.0);
                 let x = (screen_width() - size.width) / 2.0;
                 draw_text(&text, x + 3.0, y + 3.0, 56.0, BLACK);
@@ -1110,31 +1153,13 @@ async fn main() {
 
         player1.draw(&textures);
         player2.draw(&textures);
-
         set_default_camera();
 
-        // 開始前は画面を薄暗くする
         if matches!(game_state, GameState::Countdown(_)) {
-            draw_rectangle(
-                0.0,
-                0.0,
-                screen_width(),
-                screen_height(),
-                Color::new(0.0, 0.0, 0.0, 0.5),
-            );
+            draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.0, 0.0, 0.0, 0.5));
         }
-        // 操作ガイド表示
-        draw_text("1P: Arrows Move/Jump | G Punch | K Kick | Fwd+K / Back+K / Back+G Throw", 15.0, 25.0, 18.0, WHITE);
-        let guide2 = if training {
-            "TRAINING | Fwd x2 Dash | Down Dodge | Back Guard | Esc: Pause"
-        } else if vs_cpu {
-            "Fwd x2 Dash | Down Dodge | Back Guard | 2P: CPU (F1)"
-        } else {
-            "2P: A/D/W Move | F Punch | R Kick | S Dodge | Back Guard (F1: CPU)"
-        };
-        draw_text(guide2, 15.0, 48.0, 18.0, LIGHTGRAY);
+        draw_text("Pause/Esc", 15.0, 35.0, 32.0, BLACK);
 
-        // 上段：スタミナ、下段：精神力
         let gauge_w = screen_width() * 0.4;
         let spirit_w = screen_width() * 0.3;
         for (fighter, right) in [(&player1, false), (&player2, true)] {
@@ -1152,7 +1177,6 @@ async fn main() {
             draw_text(&text, popup.x - 14.0, popup.y, 40.0, YELLOW);
         }
 
-        // KOの暗転
         let mut score_scale = 1.0;
         if let GameState::Ko(elapsed) = game_state {
             if elapsed >= KO_ZOOM_SECONDS {
@@ -1160,41 +1184,44 @@ async fn main() {
             }
             let since_count = elapsed - KO_ZOOM_SECONDS - KO_DARK_SECONDS;
             if since_count >= 0.0 {
-                // 増えた瞬間は大きく表示して、少しずつ戻す
                 score_scale = 2.0 + (1.0 - since_count / 0.4).max(0.0);
             }
+            // 5点目が決まるKOだけ「K.O」を出す（加点前は「あと1点の側が勝つか」で判定）
+            let final_ko = if since_count < 0.0 {
+                let winner = if player1.knocked_out { 1 } else { 0 };
+                player1.knocked_out != player2.knocked_out && wins[winner] + 1 >= WIN_POINTS
+            } else {
+                wins.iter().any(|&w| w >= WIN_POINTS)
+            };
+            if final_ko {
+                draw_text_center("K.O", screen_height() * 0.45, 180, RED);
+            }
+            if since_count >= 0.0 {
+                if let Some(winner) = wins.iter().position(|&w| w >= WIN_POINTS) {
+                    draw_text_center(&format!("{}P WIN!", winner + 1), screen_height() * 0.65, 90, YELLOW);
+                    draw_text_center("Enter: Title", screen_height() * 0.78, 36, WHITE);
+                }
+            }
         }
-
-        // 勝利数（暗転より手前に表示）
         if !training {
             let score = format!("{} - {}", wins[0], wins[1]);
             draw_text_center(&score, 95.0 + 25.0 * (score_scale - 1.0), (48.0 * score_scale) as u16, WHITE);
         }
-
-        // 開始前のメッセージ
-        let center_y = screen_height() * 0.45;
-        match game_state {
-            GameState::Title => {}
-            GameState::Countdown(remaining) => {
-                draw_text_center(&format!("{}", remaining.ceil()), center_y, 120, YELLOW);
-            }
-            GameState::Playing | GameState::Ko(_) => {}
+        if let GameState::Countdown(remaining) = game_state {
+            draw_text_center(&format!("{}", remaining.ceil()), screen_height() * 0.45, 120, YELLOW);
         }
-        // 一時停止画面
-        if paused {
+
+        if show_moves {
+            draw_move_list(&font);
+        } else if paused {
             draw_rectangle(0.0, 0.0, screen_width(), screen_height(), Color::new(0.0, 0.0, 0.0, 0.5));
             let center_x = screen_width() / 2.0;
-            draw_texture(&pause_title, center_x - pause_title.width() / 2.0, screen_height() * 0.22, WHITE);
-            for (i, (button, label)) in buttons.iter().zip(&pause_labels).enumerate() {
+            draw_texture(&pause_title, center_x - pause_title.width() / 2.0, screen_height() * 0.18, WHITE);
+            for (i, (button, label)) in buttons.iter().zip(PAUSE_MENU).enumerate() {
                 let color = if i == pause_selected { ORANGE } else { DARKGRAY };
                 draw_rectangle(button.x, button.y, button.w, button.h, color);
                 draw_rectangle_lines(button.x, button.y, button.w, button.h, 4.0, WHITE);
-                draw_texture(
-                    label,
-                    center_x - label.width() / 2.0,
-                    button.y + (button.h - label.height()) / 2.0,
-                    WHITE,
-                );
+                draw_jp(&font, label, center_x, button.y + 38.0, 28, WHITE);
             }
         }
         next_frame().await
