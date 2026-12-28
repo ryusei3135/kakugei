@@ -125,7 +125,6 @@ struct Input {
     jump: bool,
     punch: bool,
     kick: bool,
-    guard: bool,
 }
 
 // 方向キーの2回押しを判定する
@@ -140,10 +139,10 @@ impl Keyboard {
 
     // 1P = ←→↑ / G / K / RightShift、2P = A D W / F / R / LeftShift
     fn read(&mut self, dt: f32, is_player1: bool, facing_left: bool) -> Input {
-        let [left, right, jump, dodge, punch, kick, guard] = if is_player1 {
-            [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down, KeyCode::G, KeyCode::K, KeyCode::RightShift]
+        let [left, right, jump, dodge, punch, kick] = if is_player1 {
+            [KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down, KeyCode::G, KeyCode::K]
         } else {
-            [KeyCode::A, KeyCode::D, KeyCode::W, KeyCode::S, KeyCode::F, KeyCode::R, KeyCode::LeftShift]
+            [KeyCode::A, KeyCode::D, KeyCode::W, KeyCode::S, KeyCode::F, KeyCode::R]
         };
         let (fwd, back) = if facing_left { (left, right) } else { (right, left) };
         let mut input = Input {
@@ -153,7 +152,6 @@ impl Keyboard {
             dodge: is_key_pressed(dodge),
             punch: is_key_pressed(punch),
             kick: is_key_pressed(kick),
-            guard: is_key_down(guard),
             ..Default::default()
         };
 
@@ -228,7 +226,7 @@ impl Ai {
             return input;
         }
         if self.guard_timer > 0.0 {
-            input.guard = true;
+            input.back = true; // 後ろを押すとガード
             return input;
         }
 
@@ -284,6 +282,9 @@ impl Ai {
 // スタミナの調整用
 const STAMINA_MAX: f32 = 100.0;
 const STAMINA_RECOVERY: f32 = 4.0; // 1秒あたりの回復量
+const INVINCIBLE_SECONDS: f32 = 1.0; // 無敵時間
+const HITS_FOR_INVINCIBLE: u32 = 5; // パンチ・キックを合わせてこの回数受けると無敵
+const GUARD_DISTANCE: f32 = 200.0; // この距離以内の攻撃をガードする
 const EXHAUSTED_SECONDS: f32 = 3.0; // 0になったあと回復が止まる時間（この間に受けると負け）
 
 // gauge.png 内の位置（画像のピクセル単位）
@@ -448,6 +449,8 @@ struct Fighter {
     damage_taken: Option<f32>, // 受けたダメージ（数字表示用）
     exhausted_timer: f32,      // 体力切れの残り時間
     knocked_out: bool,
+    invincible_timer: f32,
+    hit_count: u32, // パンチ・キックを受けた回数
 }
 
 impl Fighter {
@@ -477,6 +480,8 @@ impl Fighter {
             damage_taken: None,
             exhausted_timer: 0.0,
             knocked_out: false,
+            invincible_timer: 0.0,
+            hit_count: 0,
         }
     }
 
@@ -527,7 +532,19 @@ impl Fighter {
     }
 
     // スタミナが0のときにダメージを受けると負け
-    fn apply_damage(&mut self, damage: f32) {
+    fn apply_damage(&mut self, mv: Move) {
+        // パンチ・キックは合計5回ごと、技は1回ごとに無敵になる
+        if matches!(mv, Move::Punch | Move::Kick) {
+            self.hit_count += 1;
+            if self.hit_count >= HITS_FOR_INVINCIBLE {
+                self.hit_count = 0;
+                self.invincible_timer = INVINCIBLE_SECONDS;
+            }
+        } else {
+            self.invincible_timer = INVINCIBLE_SECONDS;
+        }
+
+        let damage = mv.data().damage;
         self.damage_taken = Some(damage);
         if self.stamina <= 0.0 {
             self.knocked_out = true;
@@ -546,6 +563,10 @@ impl Fighter {
         if self.state == AnimState::Dodge {
             return true;
         }
+        // 無敵中は通常技が当たらない（闘魂必殺は貫通する）
+        if self.invincible_timer > 0.0 && !mv.is_tokon() {
+            return false;
+        }
         // 突進の移動中は通常技に対して無敵（闘魂必殺は回避でしか防げない）
         if self.state == AnimState::Dash && !mv.is_tokon() {
             return false;
@@ -561,11 +582,11 @@ impl Fighter {
         }
         // 闘魂必殺を出している最中は、ダメージを受けても技が止まらない
         if matches!(self.state, AnimState::Attack(own) if own.is_tokon()) {
-            self.apply_damage(data.damage);
+            self.apply_damage(mv);
             return true;
         }
 
-        self.apply_damage(data.damage);
+        self.apply_damage(mv);
         self.add_spirit(data.damage * 0.5);
         self.state = AnimState::Hit;
         self.current_frame = 0;
@@ -613,9 +634,10 @@ impl Fighter {
         }
     }
 
-    fn update(&mut self, dt: f32, textures: &FighterTextures, input: Input, opponent_x: f32) {
+    fn update(&mut self, dt: f32, textures: &FighterTextures, input: Input, opponent_x: f32, opponent_attacking: bool) {
         self.attack_started = false;
         self.exhausted_timer -= dt;
+        self.invincible_timer -= dt;
         if self.exhausted_timer <= 0.0 {
             self.stamina = (self.stamina + STAMINA_RECOVERY * dt).min(STAMINA_MAX);
         }
@@ -655,7 +677,9 @@ impl Fighter {
                 self.state_timer = 0.3;
                 self.dash_window = 0.6;
             } else if self.state != AnimState::Dash {
-                if input.guard && self.is_grounded {
+                // 相手が近くで攻撃中に後ろを押すとガード。それ以外は後ろ歩き
+                let threatened = opponent_attacking && (opponent_x - self.x).abs() < GUARD_DISTANCE;
+                if input.back && threatened && self.is_grounded {
                     self.state = AnimState::Guard;
                 } else {
                     if self.state == AnimState::Guard {
@@ -799,6 +823,11 @@ impl Fighter {
         // 回避中と突進中は半透明
         if matches!(self.state, AnimState::Dodge | AnimState::Dash) {
             color.a = 0.45;
+        }
+
+        // 無敵中は点滅
+        if self.invincible_timer > 0.0 && (get_time() * 12.0) as i64 % 2 == 0 {
+            color.a = 0.3;
         }
 
         draw_texture_ex(
@@ -965,8 +994,8 @@ async fn main() {
             player1.apply_physics(dt);
             player2.apply_physics(dt);
         } else {
-            player1.update(dt, &textures, input1, player2.x);
-            player2.update(dt, &textures, input2, player1.x);
+            player1.update(dt, &textures, input1, player2.x, player2.is_attacking());
+            player2.update(dt, &textures, input2, player1.x, player1.is_attacking());
         }
 
         for fighter in [&player1, &player2] {
@@ -1097,11 +1126,11 @@ async fn main() {
         // 操作ガイド表示
         draw_text("1P: Arrows Move/Jump | G Punch | K Kick | Fwd+K / Back+K / Back+G Throw", 15.0, 25.0, 18.0, WHITE);
         let guide2 = if training {
-            "TRAINING | Fwd x2 Dash | Down Dodge | R-Shift Guard | Esc: Pause"
+            "TRAINING | Fwd x2 Dash | Down Dodge | Back Guard | Esc: Pause"
         } else if vs_cpu {
-            "Fwd x2 Dash | Down Dodge | R-Shift Guard | 2P: CPU (F1)"
+            "Fwd x2 Dash | Down Dodge | Back Guard | 2P: CPU (F1)"
         } else {
-            "2P: A/D/W Move | F Punch | R Kick | S Dodge | L-Shift Guard (F1: CPU)"
+            "2P: A/D/W Move | F Punch | R Kick | S Dodge | Back Guard (F1: CPU)"
         };
         draw_text(guide2, 15.0, 48.0, 18.0, LIGHTGRAY);
 

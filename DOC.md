@@ -35,7 +35,7 @@
 | `Attack(Move)` | 技の実行中。他の操作は不可 |
 | `Dash` | 突進。最大 0.3 秒、相手との間隔が 70px になると終了 |
 | `Dodge` | 回避。0.3 秒後退する。再使用まで開始から 0.7 秒 |
-| `Guard` | ガード |
+| `Guard` | ガード。相手が 200px 以内で攻撃中に後ろを押すと入る |
 | `Hit` | 被弾硬直。打撃 0.35 秒、投げ 0.7 秒 |
 
 ジャンプの初速は -550、重力は 1400 です。地面は画面の高さの 75% の位置です。
@@ -67,7 +67,7 @@
 
 `take_hit` は次の順に判定します。
 
-1. 回避中: 無効化（その技は終了扱い）
+1. 回避中: 無効化（その技は終了扱い）。回避の次に、無敵中（`invincible_timer`）なら通常技は当たらない
 2. 突進中で通常技: すり抜ける
 3. 通常の投げ技で相手が空中: 当たらない
 4. ガード中で通常技: 無効化し、15px 押し戻す
@@ -111,7 +111,7 @@ macroquad は mp3 を再生できないため、起動時に symphonia で 16bit
 
 ## 調整用の定数
 
-`EXHAUSTED_SECONDS`、`KO_ZOOM_SECONDS`、`KO_DARK_SECONDS`、`KO_SCORE_SECONDS`、`KO_ZOOM`、`BASE_G`、`BASE_K`、`POPUP_SECONDS`、`STAMINA_MAX`、`STAMINA_RECOVERY`、`SPIRIT_MAX`、`PINCH_STAMINA`、`PINCH_SPIRIT`、`RUSH_SPEED`、`RUSH_STOP`、`COUNTDOWN_SECONDS`、`Keyboard::DOUBLE_TAP`、`Ai` の定数、`Move::data()`
+`INVINCIBLE_SECONDS`、`HITS_FOR_INVINCIBLE`、`GUARD_DISTANCE`、`EXHAUSTED_SECONDS`、`KO_ZOOM_SECONDS`、`KO_DARK_SECONDS`、`KO_SCORE_SECONDS`、`KO_ZOOM`、`BASE_G`、`BASE_K`、`POPUP_SECONDS`、`STAMINA_MAX`、`STAMINA_RECOVERY`、`SPIRIT_MAX`、`PINCH_STAMINA`、`PINCH_SPIRIT`、`RUSH_SPEED`、`RUSH_STOP`、`COUNTDOWN_SECONDS`、`Keyboard::DOUBLE_TAP`、`Ai` の定数、`Move::data()`
 
 ## 技を追加する手順
 
