@@ -26,9 +26,11 @@ struct MoveData {
     throw: bool,  // 投げ技（ガード不可・地上の相手のみ・打ち上げる）
 }
 
+const CHAR_SCALE: f32 = 1.5; // キャラの大きさ（1.0が元のサイズ）
+
 // 突進と、闘魂必殺の踏み込みの速さ（60fpsで1フレーム50px）
 const RUSH_SPEED: f32 = 3000.0;
-const RUSH_STOP: f32 = 70.0; // 相手との間隔がここまで来たら止まる
+const RUSH_STOP: f32 = 70.0 * CHAR_SCALE; // 相手との間隔がここまで来たら止まる
 
 // 基礎ダメージ（G と K）。各技のダメージは「基礎ダメージ × 技の倍率」
 const BASE_G: f32 = 8.0;
@@ -65,18 +67,29 @@ enum AnimState {
     Hit,   // 攻撃を食らった状態（hit_pose_2）
 }
 
+// 画像の表示倍率（待機画像の高さ340pxが画面上で150px × CHAR_SCALE になる）
+const SPRITE_SCALE: f32 = 150.0 / 340.0 * CHAR_SCALE;
+// 元画像ごとの描かれている大きさの差を直す倍率
+const HIT_SCALE: f32 = 0.58;
+const THROW_SCALE: f32 = 0.82;
+
+// 1枚の画像と、その描き方
+struct Sprite {
+    tex: Texture2D,
+    anchor: f32, // キャラの中心のX座標（元画像のピクセル、右向き）
+    foot: f32,   // 足元より下の余白（元画像のピクセル）
+    scale: f32,
+}
+
 // 共通のテクスチャセット（1Pと2Pで同じ画像を共有してメモリ節約）
 struct FighterTextures {
-    idle: Vec<Texture2D>,
-    walk: Vec<Texture2D>,
-    punch: Vec<Texture2D>,
-    kick: Vec<Texture2D>,
-    osoto: Vec<Texture2D>,
-    ogoshi: Vec<Texture2D>,
-    tokon_osoto: Vec<Texture2D>,
-    tokon_ogoshi: Vec<Texture2D>,
-    guard: Texture2D,
-    hit: Texture2D,
+    idle: Vec<Sprite>,
+    punch: Vec<Sprite>,
+    kick: Vec<Sprite>,
+    osoto: Vec<Sprite>,  // 投げ技の画像は相手も一緒に描かれている
+    ogoshi: Vec<Sprite>,
+    seoi: Vec<Sprite>,
+    hit: Vec<Sprite>, // HitPose の順
 }
 
 async fn load_image(name: &str) -> Texture2D {
@@ -85,30 +98,75 @@ async fn load_image(name: &str) -> Texture2D {
     tex
 }
 
-// name_frame_01.png ～ name_frame_04.png を読み込む
-async fn load_frames(name: &str) -> Vec<Texture2D> {
-    let mut frames = Vec::new();
-    for i in 1..=4 {
-        frames.push(load_image(&format!("{}_frame_{:02}", name, i)).await);
+// (ファイル名, 中心X, 下の余白) の一覧を読み込む
+async fn load_sprites(list: &[(&str, f32, f32)], scale: f32) -> Vec<Sprite> {
+    let mut sprites = Vec::new();
+    for &(name, anchor, foot) in list {
+        sprites.push(Sprite { tex: load_image(name).await, anchor, foot, scale: SPRITE_SCALE * scale });
     }
-    frames
+    sprites
 }
 
 impl FighterTextures {
     async fn load() -> Self {
         Self {
-            idle: vec![load_image("01_idle_1").await, load_image("02_idle_2").await],
-            walk: vec![load_image("04_walk_1").await, load_image("05_walk_2").await],
-            punch: load_frames("02_punch_kumite").await,
-            kick: load_frames("01_kick_sweep").await,
-            osoto: load_frames("03_rush_osotogari").await,
-            ogoshi: load_frames("04_rush_ogoshi").await,
-            tokon_osoto: load_frames("06_tokon_ouchigari").await,
-            tokon_ogoshi: load_frames("05_tokon_ogoshi").await,
-            guard: load_image("hit_pose_1").await,
-            hit: load_image("hit_pose_2").await,
+            idle: load_sprites(&[("01_idle_1", 140.0, 0.0), ("02_idle_2", 141.0, 0.0)], 1.0).await,
+            punch: load_sprites(&[
+                ("07_punch_1", 140.0, 0.0),
+                ("08_punch_2", 143.0, 0.0),
+                ("09_punch_3", 145.0, 0.0),
+                ("10_punch_4", 140.0, 0.0),
+            ], 1.0).await,
+            kick: load_sprites(&[
+                ("03_kick_1", 135.0, 0.0),
+                ("04_kick_2", 140.0, 0.0),
+                ("05_kick_3", 130.0, 0.0),
+                ("06_kick_4", 148.0, 0.0),
+            ], 1.0).await,
+            osoto: load_sprites(&[
+                ("osoto_gari_4_frames/01_grip_and_balance", 150.0, 0.0),
+                ("osoto_gari_4_frames/02_sweep_entry", 160.0, 0.0),
+                ("osoto_gari_4_frames/03_opponent_airborne", 150.0, 0.0),
+                ("osoto_gari_4_frames/04_takedown", 130.0, 23.0),
+            ], THROW_SCALE).await,
+            ogoshi: load_sprites(&[
+                ("attacker/attacker_frame_1", 390.0, 1.0),
+                ("attacker/attacker_frame_2", 300.0, 0.0),
+                ("attacker/attacker_frame_3", 380.0, 0.0),
+                ("attacker/attacker_frame_4", 200.0, 0.0),
+            ], THROW_SCALE).await,
+            seoi: load_sprites(&[
+                ("seoi_nage_4_frames/01_grip_and_entry", 380.0, 0.0),
+                ("seoi_nage_4_frames/02_turn_and_load", 260.0, 0.0),
+                ("seoi_nage_4_frames/03_shoulder_throw", 390.0, 0.0),
+                ("seoi_nage_4_frames/04_landing", 210.0, 22.0),
+            ], THROW_SCALE).await,
+            hit: load_sprites(&[
+                ("01_hit_light_recoil", 200.0, 0.0),
+                ("02_hit_body_recoil", 245.0, 0.0),
+                ("03_hit_airborne", 240.0, 0.0),
+                ("04_hit_fall_recovery", 230.0, 0.0),
+            ], HIT_SCALE).await,
         }
     }
+}
+
+// 食らったときの画像
+#[derive(Clone, Copy)]
+enum HitPose {
+    Light,    // 殴られた
+    Body,     // 蹴られた
+    Airborne, // 闘魂必殺以外で空中にいるときに打撃を受けた
+    Down,     // 投げられた後
+}
+
+const THROW_DISTANCE: f32 = 80.0 * CHAR_SCALE; // 投げた相手が落ちる位置
+const DOWN_SECONDS: f32 = 0.5; // 投げの後に倒れている時間
+
+// 投げ終わったら、隠していた相手を投げた先に出す
+fn finish_throw(thrower: &Fighter, victim: &mut Fighter) {
+    victim.x = (thrower.x + THROW_DISTANCE * thrower.direction()).clamp(0.0, screen_width() - victim.width);
+    victim.facing_left = !thrower.facing_left;
 }
 
 const SPIRIT_MAX: f32 = 100.0; // 満タンで闘魂状態
@@ -192,7 +250,7 @@ impl Ai {
     // 強さの調整用
     const GUARD_CHANCE: f32 = 0.3;
     const DODGE_CHANCE: f32 = 0.2;
-    const ATTACK_RANGE: f32 = 100.0;
+    const ATTACK_RANGE: f32 = 100.0 * CHAR_SCALE;
 
     fn new() -> Self {
         Self {
@@ -233,11 +291,11 @@ impl Ai {
         if self.think_timer <= 0.0 {
             self.think_timer = rand::gen_range(0.2, 0.45);
             let roll: f32 = rand::gen_range(0.0, 1.0);
-            self.action = if me.is_tokon() && distance < 220.0 {
+            self.action = if me.is_tokon() && distance < 220.0 * CHAR_SCALE {
                 input.dash = true;
                 AiAction::Special
             } else if distance > Self::ATTACK_RANGE {
-                if distance > 250.0 && roll < 0.2 {
+                if distance > 250.0 * CHAR_SCALE && roll < 0.2 {
                     input.dash = true;
                 }
                 if roll < 0.8 { AiAction::Approach } else { AiAction::Wait }
@@ -284,7 +342,7 @@ const STAMINA_MAX: f32 = 100.0;
 const STAMINA_RECOVERY: f32 = 4.0; // 1秒あたりの回復量
 const INVINCIBLE_SECONDS: f32 = 1.0; // 無敵時間
 const HITS_FOR_INVINCIBLE: u32 = 5; // パンチ・キックを合わせてこの回数受けると無敵
-const GUARD_DISTANCE: f32 = 200.0; // この距離以内の攻撃をガードする
+const GUARD_DISTANCE: f32 = 200.0 * CHAR_SCALE; // この距離以内の攻撃をガードする
 const EXHAUSTED_SECONDS: f32 = 3.0; // 0になったあと回復が止まる時間（この間に受けると負け）
 
 // gauge.png 内の位置（画像のピクセル単位）
@@ -348,7 +406,7 @@ const MENU: [&str; 2] = ["START", "TRAINING MODE"];
 
 // 1P と 2P を初期位置で作る
 fn new_fighters() -> (Fighter, Fighter) {
-    let y = screen_height() * 0.75 - 128.0;
+    let y = screen_height() * 0.75 - 128.0 * CHAR_SCALE;
     (
         // 左：自分（1P、右向き、通常色）
         Fighter::new(150.0, y, false, WHITE),
@@ -451,6 +509,8 @@ struct Fighter {
     knocked_out: bool,
     invincible_timer: f32,
     hit_count: u32, // パンチ・キックを受けた回数
+    hit_pose: HitPose,
+    throwing: bool, // 投げが決まって、2人分の画像を再生中
 }
 
 impl Fighter {
@@ -460,8 +520,8 @@ impl Fighter {
             y,
             vy: 0.0,
             is_grounded: false,
-            width: 128.0,
-            height: 128.0,
+            width: 128.0 * CHAR_SCALE,
+            height: 128.0 * CHAR_SCALE,
             speed: 250.0,
             state: AnimState::Idle,
             current_frame: 0,
@@ -482,6 +542,8 @@ impl Fighter {
             knocked_out: false,
             invincible_timer: 0.0,
             hit_count: 0,
+            hit_pose: HitPose::Light,
+            throwing: false,
         }
     }
 
@@ -506,29 +568,33 @@ impl Fighter {
         let AnimState::Attack(mv) = self.state else {
             return None;
         };
+        if self.throwing {
+            return None;
+        }
         let active = self.current_frame == 2 || (mv == Move::Punch && self.current_frame == 1);
         if !active {
             return None;
         }
-        let reach = mv.data().reach;
+        let reach = mv.data().reach * CHAR_SCALE;
         let hit_x = if self.facing_left {
-            self.x + 40.0 - reach
+            self.x + 40.0 * CHAR_SCALE - reach
         } else {
-            self.x + self.width - 40.0
+            self.x + self.width - 40.0 * CHAR_SCALE
         };
         // (上端, 高さ)。パンチは (20, 88) でリーチ 65
         let (top, height) = match mv {
-            Move::TokonOsoto | Move::TokonOgoshi => (self.y - 150.0, self.height + 150.0),
-            Move::Kick => (self.y + 80.0, 45.0),        // 足元
-            Move::Osoto => (self.y - 10.0, 125.0),      // 上に大きい
-            _ => (self.y + 20.0, self.height - 40.0),
+            Move::TokonOsoto | Move::TokonOgoshi => (self.y - 150.0 * CHAR_SCALE, self.height + 150.0 * CHAR_SCALE),
+            Move::Kick => (self.y + 80.0 * CHAR_SCALE, 45.0 * CHAR_SCALE),        // 足元
+            Move::Osoto => (self.y - 10.0 * CHAR_SCALE, 125.0 * CHAR_SCALE),      // 上に大きい
+            _ => (self.y + 20.0 * CHAR_SCALE, self.height - 40.0 * CHAR_SCALE),
         };
         Some((mv, Rect::new(hit_x, top, reach, height)))
     }
 
     // 体の当たり判定（食らい判定）
     fn get_hurtbox(&self) -> Rect {
-        Rect::new(self.x + 24.0, self.y + 10.0, self.width - 48.0, self.height - 10.0)
+        let (side, top) = (24.0 * CHAR_SCALE, 10.0 * CHAR_SCALE);
+        Rect::new(self.x + side, self.y + top, self.width - side * 2.0, self.height - top)
     }
 
     // スタミナが0のときにダメージを受けると負け
@@ -591,16 +657,37 @@ impl Fighter {
         self.state = AnimState::Hit;
         self.current_frame = 0;
         self.dash_window = 0.0;
+        self.throwing = false;
         if data.throw {
-            self.hit_stun_timer = 0.7;
-            self.vy = -350.0;
-            self.is_grounded = false;
-            self.x += 80.0 * attacker_direction;
+            // 投げの画像が終わるまで＋倒れている時間だけ動けない
+            self.hit_pose = HitPose::Down;
+            self.hit_stun_timer = data.frame_time * 4.0 + DOWN_SECONDS;
         } else {
+            self.hit_pose = if !self.is_grounded {
+                HitPose::Airborne
+            } else if mv == Move::Kick {
+                HitPose::Body
+            } else {
+                HitPose::Light
+            };
             self.hit_stun_timer = 0.35;
             self.x += 30.0 * attacker_direction;
         }
         true
+    }
+
+    // 相手に攻撃を当てる。投げが決まったら投げの画像を最初から再生する
+    fn strike(&mut self, mv: Move, victim: &mut Fighter) {
+        self.attack_has_hit = victim.take_hit(mv, self.direction());
+        let caught = mv.data().throw
+            && self.attack_has_hit
+            && victim.state == AnimState::Hit
+            && self.state == AnimState::Attack(mv);
+        if caught {
+            self.throwing = true;
+            self.current_frame = 0;
+            self.anim_timer = 0.0;
+        }
     }
 
     fn start_move(&mut self, mv: Move) {
@@ -609,6 +696,7 @@ impl Fighter {
         self.anim_timer = 0.0;
         self.attack_has_hit = false;
         self.attack_started = true;
+        self.throwing = false;
         self.dash_window = 0.0;
         self.add_spirit(mv.data().spirit);
         if mv.is_tokon() {
@@ -722,6 +810,7 @@ impl Fighter {
                     if self.current_frame >= 4 {
                         self.state = AnimState::Idle;
                         self.current_frame = 0;
+                        self.throwing = false;
                     }
                 }
             }
@@ -753,11 +842,8 @@ impl Fighter {
                     self.current_frame = 0;
                     self.anim_timer = 0.0;
                 }
-                let frame_count = if self.state == AnimState::Walk {
-                    textures.walk.len()
-                } else {
-                    textures.idle.len()
-                };
+                // 歩きの画像はないので、待機の画像を使う
+                let frame_count = textures.idle.len();
                 self.anim_timer += dt;
                 while self.anim_timer >= self.anim_interval {
                     self.anim_timer -= self.anim_interval;
@@ -785,35 +871,22 @@ impl Fighter {
     }
 
     fn draw(&self, textures: &FighterTextures) {
-        // true は新しい技の画像（縦長なので比率を保って描く）
-        let (tex, new_art) = match self.state {
-            AnimState::Idle => (&textures.idle[self.current_frame], false),
-            AnimState::Walk => (&textures.walk[self.current_frame], false),
-            AnimState::Attack(mv) => {
-                let frames = match mv {
-                    Move::Punch => &textures.punch,
-                    Move::Kick => &textures.kick,
-                    Move::Osoto => &textures.osoto,
-                    // 背負投の画像はないので大腰を流用
-                    Move::Ogoshi | Move::Seoi => &textures.ogoshi,
-                    Move::TokonOsoto => &textures.tokon_osoto,
-                    Move::TokonOgoshi => &textures.tokon_ogoshi,
-                };
-                (&frames[self.current_frame], true)
-            }
-            AnimState::Dash => (&textures.osoto[0], true),
-            AnimState::Dodge => (&textures.ogoshi[0], true),
-            AnimState::Guard => (&textures.guard, false),
-            AnimState::Hit => (&textures.hit, false),
+        let sprite = match self.state {
+            AnimState::Idle | AnimState::Walk => &textures.idle[self.current_frame],
+            AnimState::Attack(mv) => match mv {
+                Move::Punch => &textures.punch[self.current_frame],
+                Move::Kick => &textures.kick[self.current_frame],
+                // 投げは決まるまで（空振りも）は手を伸ばす姿勢
+                _ if !self.throwing => &textures.punch[usize::from(self.current_frame >= 2)],
+                Move::Osoto | Move::TokonOsoto => &textures.osoto[self.current_frame],
+                Move::Ogoshi | Move::TokonOgoshi => &textures.ogoshi[self.current_frame],
+                Move::Seoi => &textures.seoi[self.current_frame],
+            },
+            // 突進・回避・ガード専用の画像はないので流用
+            AnimState::Dash | AnimState::Guard => &textures.punch[0],
+            AnimState::Dodge => &textures.idle[1],
+            AnimState::Hit => &textures.hit[self.hit_pose as usize],
         };
-
-        let size = if new_art {
-            vec2(tex.width(), tex.height()) * 0.54
-        } else {
-            vec2(self.width, self.height)
-        };
-        // 新しい画像は下に約8pxの余白がある
-        let foot_margin = if new_art { 8.0 * 0.54 } else { 0.0 };
 
         let mut color = self.tint;
         if self.is_tokon() {
@@ -830,10 +903,13 @@ impl Fighter {
             color.a = 0.3;
         }
 
+        let size = vec2(sprite.tex.width(), sprite.tex.height()) * sprite.scale;
+        // 左向きは画像を反転するので、中心の位置も左右反対になる
+        let anchor = if self.facing_left { sprite.tex.width() - sprite.anchor } else { sprite.anchor };
         draw_texture_ex(
-            tex,
-            self.x + (self.width - size.x) / 2.0,
-            self.y + self.height - size.y + foot_margin,
+            &sprite.tex,
+            self.x + self.width / 2.0 - anchor * sprite.scale,
+            self.y + self.height - size.y + sprite.foot * sprite.scale,
             color,
             DrawTextureParams {
                 flip_x: self.facing_left,
@@ -844,9 +920,9 @@ impl Fighter {
     }
 }
 
-
 const WIN_POINTS: u32 = 5; // 先にこの点数を取った側の勝ち
 const SE_VOLUME: f32 = 0.25; // 蹴り・パンチの音量（0.0～1.0）
+const THROW_VOLUME: f32 = 0.6; // 投げ技の音量
 const PAUSE_MENU: [&str; 4] = ["ゲームに戻る", "技表", "やり直し", "ホーム画面"];
 
 // 日本語フォントで、x を中心に文字を描く
@@ -906,6 +982,13 @@ async fn main() {
     let punch_sounds = [
         load_mp3("assets/punch_mp3_1.mp3").await,
         load_mp3("assets/punch_mp3_2.mp3").await,
+    ];
+
+    // 順番: 大腰、大外、背負投
+    let throw_sounds = [
+        load_mp3("assets/01_ogoshi_voice.mp3").await,
+        load_mp3("assets/02_osotogari_voice.mp3").await,
+        load_mp3("assets/03_seoinage_voice.mp3").await,
     ];
 
     let (mut player1, mut player2) = new_fighters();
@@ -1057,12 +1140,21 @@ async fn main() {
         } else {
             // 攻撃中かどうかは更新前の値を使い、1Pと2Pの条件をそろえる
             let (attack1, attack2) = (player1.is_attacking(), player2.is_attacking());
+            let (throw1, throw2) = (player1.throwing, player2.throwing);
             player1.update(dt, &textures, input1, player2.x, attack2);
             player2.update(dt, &textures, input2, player1.x, attack1);
+            if throw1 && !player1.throwing {
+                finish_throw(&player1, &mut player2);
+            }
+            if throw2 && !player2.throwing {
+                finish_throw(&player2, &mut player1);
+            }
         }
 
         for fighter in [&player1, &player2] {
-            if playing && fighter.attack_started {
+            // 投げ技は当たったときに専用の音を鳴らすので、ここは殴りと蹴りだけ
+            let strike = matches!(fighter.state, AnimState::Attack(Move::Punch | Move::Kick));
+            if playing && fighter.attack_started && strike {
                 let index = rand::gen_range(0, punch_sounds.len());
                 let params = PlaySoundParams { looped: false, volume: SE_VOLUME };
                 play_sound(&punch_sounds[index], params);
@@ -1083,17 +1175,38 @@ async fn main() {
             }
             _ => {
                 if let Some((mv, _)) = hit1 {
-                    player1.attack_has_hit = player2.take_hit(mv, player1.direction());
+                    player1.strike(mv, &mut player2);
                 }
                 if let Some((mv, _)) = hit2 {
-                    player2.attack_has_hit = player1.take_hit(mv, player2.direction());
+                    player2.strike(mv, &mut player1);
                 }
             }
         }
+        // 投げが決まった（ダメージが入った）ら、技ごとの音を鳴らす
+        for (hit, target) in [(hit1, &player2), (hit2, &player1)] {
+            let Some((mv, _)) = hit else { continue };
+            if target.damage_taken.is_none() {
+                continue; // ガード・回避・無敵
+            }
+            let index = match mv {
+                Move::Ogoshi | Move::TokonOgoshi => 0,
+                Move::Osoto | Move::TokonOsoto => 1,
+                Move::Seoi => 2,
+                Move::Punch | Move::Kick => continue,
+            };
+            let params = PlaySoundParams { looped: false, volume: THROW_VOLUME };
+            play_sound(&throw_sounds[index], params);
+        }
+
         if training {
             player1.knocked_out = false;
             player2.knocked_out = false;
-        } else if playing && (player1.knocked_out || player2.knocked_out) {
+        } else if playing
+            && (player1.knocked_out || player2.knocked_out)
+            && !player1.throwing
+            && !player2.throwing
+        {
+            // 投げで決着した場合は、投げの画像が終わってからKO演出に入る
             game_state = GameState::Ko(0.0);
             for fighter in [&mut player1, &mut player2] {
                 fighter.state = if fighter.knocked_out { AnimState::Hit } else { AnimState::Idle };
@@ -1151,8 +1264,13 @@ async fn main() {
             continue;
         }
 
-        player1.draw(&textures);
-        player2.draw(&textures);
+        // 投げの画像には相手も描かれているので、投げられている側は描かない
+        if !player2.throwing {
+            player1.draw(&textures);
+        }
+        if !player1.throwing {
+            player2.draw(&textures);
+        }
         set_default_camera();
 
         if matches!(game_state, GameState::Countdown(_)) {
